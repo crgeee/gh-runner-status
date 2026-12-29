@@ -135,7 +135,10 @@ _read_short_peek() {
   if [[ "$BASH_HAS_FRACTIONAL_TIMEOUT" == "1" ]]; then
     read -rsn 2 -t 0.05 "$__varname" 2>/dev/null  # bash4-ok: gated by BASH_HAS_FRACTIONAL_TIMEOUT
   else
-    read -rsn 2 -t 0 "$__varname" 2>/dev/null
+    # 3.2's `-t 0` returns without reading, which left arrow-key bytes
+    # to be taken as separate key presses. Arrows arrive whole, so this
+    # returns at once for them; only a lone Esc waits out the second.
+    read -rsn 2 -t 1 "$__varname" 2>/dev/null
   fi
 }
 
@@ -194,15 +197,15 @@ SUBCOMMANDS:
 
   watch [SECONDS]
       Live dashboard. Local stats update every 2s; SECONDS sets how
-      often GitHub is polled (default 30s). q to exit.
+      often GitHub is polled (default 30s). Arrow keys pick a runner;
+      press h inside it for all keys, q to exit.
 
   notify
       Query all configured repos and send a Telegram alert if any
       runner is offline or errored. Designed for cron / launchd.
 
   (no args, in a TTY)
-      Drops into an interactive REPL with slash commands and
-      short-form aliases. See in-REPL `/help` for details.
+      Opens the live dashboard, same as `watch`.
 
 OPTIONS:
   --config FILE   Read repos from FILE (one per line). Default:
@@ -2439,14 +2442,21 @@ EOF
 
 repl_help() {
   cat <<'EOF'
-Dashboard keys (single keystroke, no Enter):
-  r           Refresh now (instead of waiting for the timer)
-  c           Command mode — type any command, then [Enter]
-  a           Quick "add OWNER/REPO" — same as c with `add ` pre-filled
-  d           Delete a runner — asks for its name, then to confirm
-  u           Look up when each runner was last used
-  h, ?        This help
-  q, Ctrl-D   Quit
+Dashboard keys (single keystroke):
+  up/down, k/j  Select a runner
+  i, Enter      Details for the selected runner
+  s             Start it        (runners on this machine)
+  x             Stop it         (asks first if it is running a job)
+  l             Its recent logs
+  d             Delete it from GitHub (asks you to type its name)
+
+  u             Look up when each runner was last used
+  r             Refresh from GitHub now
+  c             Command mode: type any command, then Enter
+  a             Add a repo (same as c with `add ` pre-filled)
+  t             Switch theme
+  h, ?          This help
+  q             Quit (or Esc twice)
 
 Commands you can type in command mode (`c` then a line):
   list, status         Show runner status table
@@ -2556,18 +2566,13 @@ render_repl_banner() {
 render_repl_footer() {
   local has_color="$1"
   local refresh="${2:-30}"
+  local keys="[↑↓] select  [i]nfo [s]tart [x] stop [l]ogs [d]elete  •  [u]sed [r]efresh [c]ommand [a]dd [t]heme [h]elp [q]uit"
   if [[ $has_color -eq 1 ]]; then
-    printf '%s─ live • GitHub every %ss • %s' "$THEME_RULE" "$refresh" "$THEME_RESET"
-    printf '%s[r]%s%sefresh %s' "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
-    printf '%s[c]%s%sommand %s' "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
-    printf '%s[a]%s%sdd %s'     "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
-    printf '%s[d]%s%selete %s'  "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
-    printf '%s[u]%s%ssed %s'    "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
-    printf '%s[t]%s%sheme %s'   "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
-    printf '%s[h]%s%selp %s'    "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
-    printf '%s[q]%s%suit%s\n'   "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
+    printf '%s─%s ' "$THEME_RULE" "$THEME_RESET"
+    printf '%s' "$keys" | awk -v k="$THEME_HOTKEY" -v l="$THEME_HOTKEY_LBL" -v r="$THEME_RESET" '
+      { gsub(/\[[^]]*\]/, r k "&" r l); printf "%s%s%s\n", l, $0, r }'
   else
-    printf -- '- live • GitHub every %ss • [r]efresh [c]ommand [a]dd [d]elete [u]sed [t]heme [h]elp [q]uit\n' "$refresh"
+    printf -- '- %s\n' "$keys"
   fi
 }
 
@@ -2599,6 +2604,7 @@ _dashboard_refresh_cache() {
     DASHBOARD_CACHE_STATUS="no_config"
     return 0
   fi
+  DASHBOARD_QUEUED=$(count_queued_runs "${repos[@]}")
   if DASHBOARD_ROWS_CACHE=$(collect_base_rows "${repos[@]}" 2>/dev/null); then
     DASHBOARD_CACHE_STATUS="ok"
   else
@@ -2607,21 +2613,211 @@ _dashboard_refresh_cache() {
   fi
 }
 
-# "1 busy · 4 idle · 14 offline" plus this machine's load.
-_dashboard_summary() {
-  jq -rs --arg age "$1" --arg load "$(host_load_avg)" '
+# Workflow runs waiting to start, summed across repos.
+count_queued_runs() {
+  local repo n total=0
+  for repo in "$@"; do
+    n=$(gh api "repos/${repo}/actions/runs?status=queued&per_page=1" 2>/dev/null \
+      | jq -r '.total_count // 0' 2>/dev/null || true)
+    [[ "$n" =~ ^[0-9]+$ ]] && total=$(( total + n ))
+  done
+  echo "$total"
+}
+
+# One jq pass over the live rows prints:
+#   line 1   total CPU% of runners on this machine (feeds the trend)
+#   line 2   summary: counts, waiting runs, local load
+#   line 3+  repo<TAB>name<TAB>local<TAB>busy<TAB>host, in display order
+# Args: age, CPU history (space-separated), waiting runs, stale flag.
+_dashboard_digest() {
+  jq -rs --arg age "$1" --arg hist "$2" --arg queued "${3:-0}" --arg stale "${4:-0}" \
+         --arg load "$(host_load_avg)" \
+         --arg ok "${THEME_OK:-}" --arg warn "${THEME_WARN:-}" --arg dim "${THEME_DIM:-}" \
+         --arg off "${THEME_RESET:-}" --arg color "${TABLE_COLOR:-0}" '
     def n(f): [.[] | select(f)] | length;
-    "  \(n(.busy == true)) busy • \(n(.status == "online" and .busy != true)) idle • \(n(.status == "offline")) offline"
-    + (if n(.error) > 0 then " • \(n(.error)) repo error(s)" else "" end)
-    + "   runners here: \([.[] | .cpu_pct // 0] | add // 0 | floor)% CPU, \(([.[] | .rss_kb // 0] | add // 0) / 1024 | floor)M"
-    + "   load \($load)   GitHub data \($age)s old"'
+    def paint($c): if $color == "1" then $c + . + $off else . end;
+    def clean: tostring | gsub("[[:cntrl:]]"; "") | if . == "" then "-" else . end;
+    ([.[] | .cpu_pct // 0] | add // 0 | floor) as $cpu
+    | (([.[] | .rss_kb // 0] | add // 0) / 1024 | floor) as $mem
+    | n(.busy == true) as $busy
+    | n(.status == "online" and .busy != true) as $idle
+    | n(.status == "offline") as $offline
+    | ($queued | tonumber? // 0) as $q
+    | (($hist | split(" ") | map(tonumber? // empty)) + [$cpu]) as $h
+    | (($h + [100]) | max) as $top
+    | $cpu,
+      ("  " + ("\($busy) busy" | if $busy > 0 then paint($ok) else . end)
+       + " • \($idle) idle • \($offline) offline"
+       + (if n(.error) > 0 then " • " + ("\(n(.error)) repo error" | paint($warn)) else "" end)
+       + (if $q > 0 then " • " + ("\($q) run\(if $q == 1 then "" else "s" end) waiting"
+             + (if $busy + $idle == 0 then ", no runners online" else "" end) | paint($warn))
+          else "" end)
+       + (if ($h | max) > 0 then
+            "   this machine: \($cpu)% CPU "
+            + ($h[-24:] | map("▁▂▃▄▅▆▇█"[(. * 7 / $top | floor):][:1]) | add | paint($ok))
+            + " \($mem)M"
+          else "" end)
+       + "   load \($load | split(" ")[0] // "-")"
+       + ("   GitHub \($age)s ago" | paint($dim))
+       + (if $stale == "1" then " " + ("(unreachable, retrying)" | paint($warn)) else "" end)),
+      (.[] | [(.repo // "-"), (.name // "-"), (if .local == true then 1 else 0 end),
+              (if .busy == true then 1 else 0 end), (.host // "-")] | map(clean) | join("\t"))'
+}
+
+# Selection is remembered by runner, not row number, so it stays put
+# when rows re-sort.
+DASHBOARD_VIEW=""
+DASHBOARD_KEYS=""
+DASHBOARD_SUMMARY=""
+DASHBOARD_HIST=""
+DASHBOARD_QUEUED=0
+DASHBOARD_STALE=0
+DASHBOARD_NOTICE=""
+SEL_KEY=""
+SEL_INDEX=0
+
+# Recompute live rows, the summary, and where the selection now sits.
+_dashboard_update() {
+  local has_color="$1" age out cpu
+  [[ "$DASHBOARD_CACHE_STATUS" == "ok" ]] || return 0
+  age=$(( SECONDS - DASHBOARD_CACHE_AT ))
+  _live_snapshot
+  DASHBOARD_VIEW=$(apply_live "$age" sorted <<<"$DASHBOARD_ROWS_CACHE")
+  out=$(TABLE_COLOR="$has_color" _dashboard_digest "$age" "$DASHBOARD_HIST" \
+          "$DASHBOARD_QUEUED" "$DASHBOARD_STALE" <<<"$DASHBOARD_VIEW")
+  cpu="${out%%$'\n'*}"
+  out="${out#*$'\n'}"
+  DASHBOARD_SUMMARY="${out%%$'\n'*}"
+  DASHBOARD_KEYS=""
+  [[ "$out" == *$'\n'* ]] && DASHBOARD_KEYS="${out#*$'\n'}"
+  DASHBOARD_HIST="${DASHBOARD_HIST:+$DASHBOARD_HIST }${cpu:-0}"
+  # Keep the last ~24 samples ("100 " is 4 chars; 200 is ample).
+  if (( ${#DASHBOARD_HIST} > 200 )); then
+    DASHBOARD_HIST="${DASHBOARD_HIST: -160}"
+    DASHBOARD_HIST="${DASHBOARD_HIST#* }"
+  fi
+  _dashboard_select 0
+}
+
+# Move the selection by $1 rows (0 = just re-anchor) and set SEL_*.
+_dashboard_select() {
+  local delta="$1" i=0 count=0 at=-1 line repo name
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    IFS=$'\t' read -r repo name _ <<<"$line"
+    [[ "$repo"$'\t'"$name" == "$SEL_KEY" ]] && at=$count
+    count=$((count + 1))
+  done <<<"$DASHBOARD_KEYS"
+  if (( count == 0 )); then SEL_KEY=""; SEL_INDEX=0; return 0; fi
+  # Vanished runner (deleted, say): stay near the same row.
+  (( at < 0 )) && at=$SEL_INDEX
+  at=$(( at + delta ))
+  (( at < 0 )) && at=0
+  (( at >= count )) && at=$(( count - 1 ))
+  SEL_INDEX=$at
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    if (( i == at )); then
+      IFS=$'\t' read -r SEL_REPO SEL_NAME SEL_LOCAL SEL_BUSY SEL_HOST <<<"$line"
+      SEL_KEY="$SEL_REPO"$'\t'"$SEL_NAME"
+      break
+    fi
+    i=$((i + 1))
+  done <<<"$DASHBOARD_KEYS"
+  return 0
+}
+
+# Everything known about the selected runner, local or not.
+_dashboard_info() {
+  local etime
+  etime=$(jq -r --arg repo "$SEL_REPO" --arg name "$SEL_NAME" \
+    'select(.repo == $repo and .name == $name) | .etime // ""' <<<"$DASHBOARD_VIEW")
+  jq -r --arg repo "$SEL_REPO" --arg name "$SEL_NAME" --arg uptime "$(fmt_etime "$etime")" '
+    def clean: tostring | gsub("[[:cntrl:]]"; "");
+    select(.repo == $repo and .name == $name)
+    | "\(.name)",
+      "  Repo:      \(.repo)",
+      "  Host:      \(.host // "unknown (add it to the hosts file)")",
+      "  Status:    \(.status)\(if .busy == true then ", busy" else "" end)",
+      (if .job then "  Job:       \(.job)" else empty end),
+      "  Last used: \(if .busy == true then "now"
+                       elif .last_used then (.last_used | strflocaltime("%Y-%m-%d %H:%M"))
+                       else "unknown (press u to look it up)" end)",
+      (if .etime then "  Uptime:    \($uptime)" else empty end),
+      (if .cpu_pct != null then "  CPU:       \(.cpu_pct)%" else empty end),
+      (if .rss_kb != null then "  Memory:    \(.rss_kb / 1024 | floor)M" else empty end),
+      (if .runner_version then "  Version:   \(.runner_version) (\(.version_status))" else empty end),
+      (if .install_dir then "  Folder:    \(.install_dir)" else empty end),
+      "  Labels:    \(.labels // [] | join(", "))",
+      "  On GitHub: https://github.com/\(.repo)/settings/actions/runners"
+    | clean' <<<"$DASHBOARD_VIEW"
+}
+
+# Run a one-key action on the selected runner.
+_dashboard_act() {
+  local action="$1" has_color="$2" label pid i
+  [[ -n "$SEL_KEY" ]] || return 0
+  label="actions.runner.${SEL_REPO//\//-}.${SEL_NAME}"
+  if [[ "$SEL_LOCAL" != "1" && "$action" =~ ^(start|stop|logs)$ ]]; then
+    local where="another machine"
+    [[ "$SEL_HOST" != "-" ]] && where="$SEL_HOST"
+    DASHBOARD_NOTICE="$SEL_NAME is on $where; $action it from there"
+    return 0
+  fi
+  case "$action" in
+    info)
+      _screen_leave
+      printf '\n'
+      _dashboard_info
+      _pause_for_keypress "$has_color"
+      ;;
+    logs)
+      _screen_leave
+      printf '\n'
+      local_runner_logs "$label" || true
+      _pause_for_keypress "$has_color"
+      ;;
+    delete)
+      _screen_leave
+      printf '\n'
+      remove_runner "$SEL_REPO" "$SEL_NAME" || true
+      _pause_for_keypress "$has_color"
+      _dashboard_fetch_start
+      ;;
+    start|stop)
+      if [[ "$action" == "stop" && "$SEL_BUSY" == "1" ]]; then
+        local answer=""
+        printf '\n  %s is running a job, which will be cut off. Stop it anyway? [y/N] ' "$SEL_NAME"
+        read -rsn 1 answer || true
+        if [[ "$answer" != "y" && "$answer" != "Y" ]]; then
+          DASHBOARD_NOTICE="left $SEL_NAME running"
+          return 0
+        fi
+      fi
+      local_runner_action "$action" "$label" >/dev/null 2>&1 || true
+      # Report what happened, not what was asked for.
+      for i in 1 2 3; do
+        pid=$(local_runner_pid "$label")
+        [[ "$action" == "start" && -n "$pid" ]] && break
+        [[ "$action" == "stop" && -z "$pid" ]] && break
+        sleep 1
+      done
+      if [[ "$action" == "start" ]]; then
+        if [[ -n "$pid" ]]; then DASHBOARD_NOTICE="started $SEL_NAME; GitHub may take a moment to show it online"
+        else DASHBOARD_NOTICE="could not start $SEL_NAME (press l for logs)"; fi
+      else
+        if [[ -z "$pid" ]]; then DASHBOARD_NOTICE="stopped $SEL_NAME"
+        else DASHBOARD_NOTICE="$SEL_NAME is still shutting down"; fi
+      fi
+      _dashboard_fetch_start
+      ;;
+  esac
 }
 
 # Draw a full frame in one write, over the previous one. No clear-screen
 # first, so there is no flicker.
 _dashboard_paint() {
   local has_color="$1" refresh="$2" frame
-  [[ "$DASHBOARD_CACHE_STATUS" == "ok" ]] && _live_snapshot
   if [[ $has_color -eq 1 ]]; then
     DASHBOARD_LINES=$(stty size 2>/dev/null | awk '{print $1}')
     frame=$(render_dashboard "$has_color" "$refresh")
@@ -2644,7 +2840,7 @@ _dashboard_fetch_start() {
   (
     trap - EXIT
     _dashboard_refresh_cache
-    printf '%s\n%s\n' "$DASHBOARD_CACHE_STATUS" "$DASHBOARD_ROWS_CACHE" >"$out.tmp"
+    printf '%s %s\n%s\n' "$DASHBOARD_CACHE_STATUS" "${DASHBOARD_QUEUED:-0}" "$DASHBOARD_ROWS_CACHE" >"$out.tmp"
     mv "$out.tmp" "$out"
   ) </dev/null >/dev/null 2>&1 &
   DASHBOARD_FETCH_PID=$!
@@ -2654,15 +2850,25 @@ _dashboard_fetch_poll() {
   kill -0 "$DASHBOARD_FETCH_PID" 2>/dev/null && return 0
   wait "$DASHBOARD_FETCH_PID" 2>/dev/null || true
   DASHBOARD_FETCH_PID=""
-  DASHBOARD_CACHE_AT=$SECONDS
-  [[ -s "$DASHBOARD_DIR/rows" ]] || return 0
-  local data status
-  data=$(cat "$DASHBOARD_DIR/rows")
+  local data="" status rows=""
+  [[ -s "$DASHBOARD_DIR/rows" ]] && data=$(cat "$DASHBOARD_DIR/rows")
   status="${data%%$'\n'*}"
-  [[ "$status" == "fetch_error" && "$DASHBOARD_CACHE_STATUS" == "ok" ]] && return 0
-  DASHBOARD_CACHE_STATUS="$status"
-  DASHBOARD_ROWS_CACHE=""
-  [[ "$data" == *$'\n'* ]] && DASHBOARD_ROWS_CACHE="${data#*$'\n'}"
+  [[ "$data" == *$'\n'* ]] && rows="${data#*$'\n'}"
+  # Every repo failing means GitHub is unreachable: keep showing the last
+  # good data, marked stale, rather than a screen of errors.
+  if [[ "$DASHBOARD_CACHE_STATUS" == "ok" && -n "$DASHBOARD_ROWS_CACHE" ]] \
+     && [[ "$status" != "ok "* || ( "$rows" == *'"error":'* && "$rows" != *'"name":'* ) ]]; then
+    DASHBOARD_STALE=1
+    DASHBOARD_RETRY_AT=$SECONDS
+    return 0
+  fi
+  DASHBOARD_STALE=0
+  DASHBOARD_CACHE_AT=$SECONDS
+  DASHBOARD_RETRY_AT=$SECONDS
+  DASHBOARD_CACHE_STATUS="${status%% *}"
+  DASHBOARD_QUEUED="${status#* }"
+  DASHBOARD_ROWS_CACHE="$rows"
+  [[ -n "$DASHBOARD_CACHE_STATUS" ]] || DASHBOARD_CACHE_STATUS="fetch_error"
   return 0
 }
 
@@ -2674,16 +2880,30 @@ render_dashboard() {
 
   case "${DASHBOARD_CACHE_STATUS:-no_config}" in
     ok)
-      local age=$(( SECONDS - ${DASHBOARD_CACHE_AT:-$SECONDS} )) rows
-      rows=$(apply_live "$age" sorted <<<"$DASHBOARD_ROWS_CACHE")
-      _dashboard_summary "$age" <<<"$rows"
-      echo
-      # Keep the frame inside the window so redraws don't scroll. Busy
-      # runners sort first, so any cropped rows are idle or offline.
-      local max=$(( ${DASHBOARD_LINES:-0} - 8 ))
-      (( max < 5 )) && max=1000
-      TABLE_COLOR="$has_color" render_table "$rows" | awk -v max="$max" '
-        NR <= max { print } END { if (NR > max) printf "  ... %d more\n", NR - max }'
+      printf '%s\n\n' "$DASHBOARD_SUMMARY"
+      # Keep the frame inside the window so redraws don't scroll: show a
+      # window of rows around the selection.
+      local max=$(( ${DASHBOARD_LINES:-0} - 11 ))
+      (( max < 3 )) && max=1000
+      TABLE_COLOR="$has_color" render_table "$DASHBOARD_VIEW" \
+        | awk -v max="$max" -v sel="$(( SEL_INDEX + 1 ))" -v color="$has_color" '
+        NR <= 2 { print; next }
+        { row[NR - 2] = $0; n = NR - 2 }
+        END {
+          first = 1
+          if (n > max && sel > max) first = sel - max + 1
+          last = first + max - 1; if (last > n) last = n
+          for (i = first; i <= last; i++) {
+            line = row[i]
+            if (i == sel && color) {
+              gsub(/\033\[0m/, "\033[0;7m", line)
+              line = "\033[7m" line "\033[0m"
+            }
+            print line
+          }
+          if (n > max) printf "  rows %d-%d of %d\n", first, last, n
+        }'
+      [[ -n "$DASHBOARD_NOTICE" ]] && printf '\n  %s%s%s\n' "$THEME_WARN" "$DASHBOARD_NOTICE" "$THEME_RESET"
       ;;
     fetch_error)
       # shellcheck disable=SC2016 # backticks intentional in the hint
@@ -2838,6 +3058,8 @@ dashboard_loop() {
   DASHBOARD_QUIT=0
   DASHBOARD_ROWS_CACHE=""
   DASHBOARD_CACHE_AT=0
+  DASHBOARD_RETRY_AT=0
+  local redraw_only=0 notice_at=0
 
   # Quit-confirmation state (Claude-Code style): the first Ctrl-D /
   # Esc press arms a quit-pending flag that expires after 3s. A
@@ -2865,10 +3087,18 @@ dashboard_loop() {
     fi
 
     _dashboard_fetch_poll
-    if (( SECONDS - DASHBOARD_CACHE_AT >= refresh )); then
+    if (( SECONDS - DASHBOARD_RETRY_AT >= refresh )); then
       _dashboard_fetch_start
     fi
+    [[ -z "$DASHBOARD_NOTICE" ]] && notice_at=0
+    if [[ -n "$DASHBOARD_NOTICE" ]]; then
+      (( notice_at == 0 )) && notice_at=$SECONDS
+      if (( SECONDS - notice_at > 5 )); then DASHBOARD_NOTICE=""; notice_at=0; fi
+    fi
     _screen_enter
+    # Moving the selection redraws from memory, so it feels instant.
+    [[ $redraw_only -eq 1 ]] || _dashboard_update "$has_color"
+    redraw_only=0
     _dashboard_paint "$has_color" "$refresh"
 
     # If a quit is pending, surface the confirm hint right above the
@@ -2929,14 +3159,16 @@ dashboard_loop() {
       $'\e')
         # `\e` is both lone Esc AND the first byte of escape sequences.
         # Distinguish by reading follow-up bytes — bash 4+ can use a
-        # 50ms fractional timeout, bash 3.2 falls back to a non-blocking
-        # peek (arrow-key follow-up bytes are already buffered when
-        # we get here, so this works either way).
+        # 50ms fractional timeout, bash 3.2 waits up to 1s (arrow
+        # keys return at once; only a lone Esc is delayed).
         local _rest=""
         _read_short_peek _rest || true
         if [[ -n "$_rest" ]]; then
-          # Escape sequence — cancel any pending quit and ignore.
           quit_pending_at=0; quit_pending_reason=""
+          case "$_rest" in
+            '[A'|'OA') _dashboard_select -1; redraw_only=1 ;;
+            '[B'|'OB') _dashboard_select 1;  redraw_only=1 ;;
+          esac
         else
           if [[ "$quit_pending_reason" == "Esc" ]]; then
             DASHBOARD_QUIT=1
@@ -2969,12 +3201,13 @@ dashboard_loop() {
         prompt_and_run "$has_color" "add "
         _dashboard_fetch_start
         ;;
-      d|D)
-        quit_pending_at=0; quit_pending_reason=""
-        _screen_leave
-        prompt_and_run "$has_color" "remove "
-        _dashboard_fetch_start
-        ;;
+      k|K) _dashboard_select -1; redraw_only=1 ;;
+      j|J) _dashboard_select 1;  redraw_only=1 ;;
+      i|I|"") _dashboard_act info "$has_color" ;;
+      l|L) _dashboard_act logs "$has_color" ;;
+      s|S) _dashboard_act start "$has_color" ;;
+      x|X) _dashboard_act stop "$has_color" ;;
+      d|D) _dashboard_act delete "$has_color" ;;
       u|U)
         quit_pending_at=0; quit_pending_reason=""
         _screen_leave
@@ -2997,10 +3230,6 @@ dashboard_loop() {
         _theme_init
         _save_setting theme "$next"
         dlog "theme cycle: $cur -> $next"
-        ;;
-      "")
-        # Bare Enter: just redraw.
-        quit_pending_at=0; quit_pending_reason=""
         ;;
       *)
         # Any other key cancels a pending quit and shows the help hint.
@@ -3074,6 +3303,14 @@ main() {
         shift ;;
       --) shift; while [[ $# -gt 0 ]]; do args+=("$1"); shift; done ;;
       -y|--yes) args+=("$1"); shift ;;
+      # Subcommand flags: passed through for the subcommand to parse.
+      --name|--labels|--dir)
+        if [[ "${args[0]:-}" != "setup" ]]; then
+          echo "error: $1 only works with setup" >&2; exit 2
+        fi
+        args+=("$1"); shift
+        if [[ $# -gt 0 ]]; then args+=("$1"); shift; fi ;;
+      --check) args+=("$1"); shift ;;
       -*) echo "error: unknown option '$1'" >&2; exit 2 ;;
       *) args+=("$1"); shift ;;
     esac
