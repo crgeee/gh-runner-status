@@ -43,6 +43,10 @@ New behavior gets a bats test. Hermetic tests preferred — source the script wi
 }
 ```
 
+## Changing how the dashboard looks
+
+`bash docs/demo.sh` runs the real dashboard on made-up runners, so you can try changes without a fleet. If the look changes, regenerate the README images with `python3 docs/make-images.py` (standard library only). Never put real repo, host or runner names in them.
+
 ## PR workflow
 
 1. Fork + branch (`git checkout -b feat/your-thing`)

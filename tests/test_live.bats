@@ -163,3 +163,94 @@ fake_gh() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"bye!"* ]]
 }
+
+# Three rows as _dashboard_digest emits them.
+fake_fleet() {
+  DASHBOARD_CACHE_STATUS=ok
+  DASHBOARD_KEYS=$'a/b\tr1\t1\t1\there\na/b\tr2\t1\t0\there\na/b\tr3\t0\t0\track'
+  SEL_KEY=""; SEL_INDEX=0
+  _dashboard_select 0
+}
+
+@test "select: moves, and stops at both ends" {
+  fake_fleet
+  [ "$SEL_NAME" = "r1" ]
+  _dashboard_select -1; [ "$SEL_NAME" = "r1" ]
+  _dashboard_select 1;  [ "$SEL_NAME" = "r2" ]
+  _dashboard_select 9;  [ "$SEL_NAME" = "r3" ]
+}
+
+@test "select: follows the runner when rows re-sort, stays near if it vanishes" {
+  fake_fleet
+  _dashboard_select 1
+  DASHBOARD_KEYS=$'a/b\tr2\t1\t1\there\na/b\tr1\t1\t0\there\na/b\tr3\t0\t0\track'
+  _dashboard_select 0
+  [ "$SEL_NAME" = "r2" ]; [ "$SEL_INDEX" -eq 0 ]
+  _dashboard_select 2
+  DASHBOARD_KEYS=$'a/b\tr2\t1\t1\there\na/b\tr1\t1\t0\there'
+  _dashboard_select 0
+  [ "$SEL_NAME" = "r1" ]
+}
+
+@test "act: remote runner names its host instead of acting" {
+  fake_fleet; _dashboard_select 2
+  local_runner_action() { echo "$*" >>"$CALLS"; }
+  _dashboard_act stop 0
+  [[ "$DASHBOARD_NOTICE" == *"rack"* ]]
+  [ ! -e "$CALLS" ]
+}
+
+@test "act: stopping a busy runner needs y" {
+  fake_fleet
+  local_runner_action() { echo "$*" >>"$CALLS"; }
+  local_runner_pid() { :; }
+  _dashboard_fetch_start() { :; }
+  _dashboard_act stop 0 <<<"n" >/dev/null
+  [ ! -e "$CALLS" ]
+  _dashboard_act stop 0 <<<"y" >/dev/null
+  [ "$(cat "$CALLS")" = "stop actions.runner.a-b.r1" ]
+  [ "$DASHBOARD_NOTICE" = "stopped r1" ]
+}
+
+@test "act: a failed start is reported as a failure" {
+  fake_fleet; _dashboard_select 1
+  local_runner_action() { echo "started"; }
+  local_runner_pid() { :; }
+  sleep() { :; }
+  _dashboard_fetch_start() { :; }
+  _dashboard_act start 0
+  [[ "$DASHBOARD_NOTICE" == "could not start r2"* ]]
+}
+
+@test "digest: counts, waiting runs and trend" {
+  host_load_avg() { echo "1.5 1 1"; }
+  out=$(_dashboard_digest 3 "0 50" 6 0 <<<'{"repo":"a/b","name":"r1","status":"offline","cpu_pct":100}')
+  [ "$(sed -n 1p <<<"$out")" = "100" ]
+  [[ "$(sed -n 2p <<<"$out")" == *"0 busy • 0 idle • 1 offline • 6 runs waiting, no runners online"*"▁▄█"* ]]
+  [ "$(sed -n 3p <<<"$out")" = $'a/b\tr1\t0\t0\t-' ]
+}
+
+@test "fetch: GitHub being unreachable keeps the last good rows" {
+  DASHBOARD_CACHE_STATUS=ok
+  DASHBOARD_ROWS_CACHE='{"name":"r1"}'
+  DASHBOARD_CACHE_AT=0
+  _dashboard_refresh_cache() { DASHBOARD_CACHE_STATUS=ok; DASHBOARD_ROWS_CACHE='{"repo":"a/b","error":"offline"}'; }
+  _dashboard_fetch_start
+  wait "$DASHBOARD_FETCH_PID"
+  _dashboard_fetch_poll
+  [ "$DASHBOARD_STALE" -eq 1 ]
+  [ "$DASHBOARD_ROWS_CACHE" = '{"name":"r1"}' ]
+  rm -rf "$DASHBOARD_DIR"
+}
+
+@test "arrow keys: both follow-up bytes are consumed" {
+  { _read_short_peek rest; IFS= read -r after; } < <(printf '[Bq\n')
+  [ "$rest" = "[B" ]
+  [ "$after" = "q" ]
+}
+
+@test "setup: documented flags reach the subcommand" {
+  run "${BATS_TEST_DIRNAME}/../gh-runner-status" setup not-a-repo --name x --labels y --dir /tmp/z --yes
+  [[ "$output" != *"unknown option"* ]]
+  [ "$status" -ne 0 ]
+}
