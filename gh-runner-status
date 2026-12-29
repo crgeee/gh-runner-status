@@ -139,8 +139,26 @@ _read_short_peek() {
   fi
 }
 
+# Dashboard screen mode: hidden cursor, and no auto-wrap so an over-wide
+# row is cropped instead of breaking in-place redraws.
+SCREEN_ACTIVE=0
+_screen_enter() {
+  [[ -t 1 && $SCREEN_ACTIVE -eq 0 ]] || return 0
+  SCREEN_ACTIVE=1
+  printf '\033[?25l\033[?7l'
+}
+_screen_leave() {
+  [[ $SCREEN_ACTIVE -eq 1 ]] || return 0
+  SCREEN_ACTIVE=0
+  printf '\033[?25h\033[?7h'
+}
+
 tmpdir=""
-trap 'rm -rf "${tmpdir:-}"' EXIT
+_on_exit() {
+  _screen_leave
+  rm -rf "${tmpdir:-}" "${DASHBOARD_DIR:-}"
+}
+trap _on_exit EXIT
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -167,9 +185,16 @@ SUBCOMMANDS:
   restart NAME    Restart a local runner.
   logs NAME       Tail the most recent stdout/stderr logs.
 
+  remove [OWNER/REPO] NAME [--yes]
+      Unregister a runner from GitHub, after confirmation. If it is
+      installed here, also uninstalls its service. Keeps its folder.
+
+  last-used [OWNER/REPO...]
+      Look up when each runner last ran a job, from recent runs.
+
   watch [SECONDS]
-      Auto-refresh the status table on an interval (default 30s).
-      Ctrl-C to exit.
+      Live dashboard. Local stats update every 2s; SECONDS sets how
+      often GitHub is polled (default 30s). q to exit.
 
   notify
       Query all configured repos and send a Telegram alert if any
@@ -197,6 +222,11 @@ EXAMPLES:
   gh runner-status local
   gh runner-status restart actions.runner.owner-repo.runner-1
   gh runner-status notify
+
+HOSTS FILE (optional, ~/.config/gh-runner-status/hosts):
+  Names the machine shown in the HOST column. "PATTERN HOST" per line.
+
+      build-mac-*  mac-mini
 
 CONFIG FILE FORMAT:
   Lines beginning with '#' are comments. One "owner/repo" per line.
@@ -329,79 +359,150 @@ fetch_runners() {
     <<<"$response"
 }
 
-# Given a row JSON object (from fetch_runners), enrich it with per-runner
-# local metrics if the runner happens to be installed on this machine.
-# Matches by LaunchAgent label `actions.runner.<owner>-<repo>.<name>`.
-# Adds: cpu_pct, rss_kb, jobs_active. Pass-through for unmatched/remote
-# runners (their fields stay null and the table renders "-").
-enrich_with_local_metrics() {
-  local local_runners
-  local_runners=$(list_local_runners 2>/dev/null || true)
+# Runner stats come in two speeds:
+#   slow — GitHub state plus per-install facts (version, last use, host)
+#   live — CPU, memory, uptime and current job, from ONE `ps` snapshot
+# so the dashboard can redraw every couple of seconds without spawning
+# processes per runner or waiting on the network.
 
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    local repo name expected_label match pid metrics cpu rss jobs
-    repo=$(jq -r '.repo // ""' <<<"$line")
-    name=$(jq -r '.name // ""' <<<"$line")
-    if [[ -z "$repo" || -z "$name" ]]; then
-      echo "$line"
-      continue
+# Epoch mtime of a file (BSD stat, then GNU stat).
+_mtime() {
+  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || true
+}
+
+# Slow half, local: tag rows for runners installed on this machine.
+enrich_with_local_meta() {
+  local rows label dir version log used meta=""
+  rows=$(cat)
+  [[ -z "$rows" ]] && return 0
+  while IFS= read -r label; do
+    [[ -z "$label" ]] && continue
+    dir=$(local_runner_install_dir "$label")
+    version=$(local_runner_version "$label")
+    # One Worker log per job; its last write is when the job ended.
+    used=""
+    if [[ -n "$dir" ]]; then
+      log=$(find "$dir/_diag/" -maxdepth 1 -name 'Worker_*.log' 2>/dev/null | sort | tail -1 || true)
+      [[ -n "$log" ]] && used=$(_mtime "$log")
     fi
-    expected_label="actions.runner.${repo//\//-}.${name}"
-    match=""
-    if [[ -n "$local_runners" ]]; then
-      match=$(grep -Fx "$expected_label" <<<"$local_runners" 2>/dev/null || true)
+    meta+="${label}"$'\t'"${dir}"$'\t'"${version}"$'\t'"$(runner_version_status "$version")"$'\t'"${used}"$'\n'
+  done < <(list_local_runners 2>/dev/null || true)
+  jq -c --arg meta "$meta" '
+    ($meta | split("\n") | map(select(. != "") | split("\t")
+      | {key: .[0], value: {local: true, install_dir: .[1],
+          runner_version: (if .[2] == "" then null else .[2] end),
+          version_status: .[3], last_used: (.[4] | tonumber? // null)}})
+      | from_entries) as $m
+    | . + ($m["actions.runner.\(.repo // "" | gsub("/"; "-")).\(.name // "")"] // {})
+  ' <<<"$rows"
+}
+
+# Sum a `ps` listing (pid ppid etime pcpu rss command...) into one TSV
+# line per runner install: dir, etime, cpu, rss, tree size, worker pid,
+# worker seconds. A runner's root is its runsvc.sh or Runner.Listener.
+_summarize_ps() {
+  awk '
+    function secs(t,   a, b, n, i, d, x) {
+      d = 0; if (split(t, a, "-") == 2) { d = a[1]; t = a[2] }
+      n = split(t, b, ":"); x = 0
+      for (i = 1; i <= n; i++) x = x * 60 + b[i]
+      return d * 86400 + x
+    }
+    {
+      pid = $1; pp[pid] = $2; et[pid] = $3; cpu[pid] = $4; rss[pid] = $5
+      c = $0
+      sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+/, "", c)
+      if (c ~ /^[^ ]*bash \/.*\/runsvc\.sh$/) {
+        sub(/^[^ ]*bash /, "", c); sub(/\/runsvc\.sh$/, "", c); root[pid] = c
+      } else if (c ~ /^\/.*\/bin[^\/]*\/Runner\.Listener( |$)/) {
+        sub(/\/bin[^\/]*\/Runner\.Listener.*$/, "", c); root[pid] = c
+      } else if (c ~ /^\/.*\/Runner\.Worker( spawnclient|$)/) worker[pid] = 1
+    }
+    END {
+      for (pid in pp) {
+        q = pid; hops = 0
+        while (!(q in root) && (q in pp) && q > 1 && hops++ < 64) q = pp[q]
+        if (!(q in root)) continue
+        d = root[q]
+        n[d]++; sc[d] += cpu[pid]; sr[d] += rss[pid]
+        if (pid in root) { x = secs(et[pid]); if (!(d in up) || x > up[d]) { up[d] = x; ue[d] = et[pid] } }
+        if (pid in worker) { wp[d] = pid; ws[d] = secs(et[pid]) }
+      }
+      for (d in n) printf "%s\t%s\t%.1f\t%d\t%d\t%s\t%s\n", d, ue[d], sc[d], sr[d], n[d], wp[d], ws[d]
+    }'
+}
+
+# Job name from a runner's newest listener log. Log names embed a UTC
+# timestamp, so a name sort is chronological. Trailing slash: _diag may
+# be a symlink to another volume.
+_job_name_from_log() {
+  local log
+  log=$(find "$1/_diag/" -maxdepth 1 -name 'Runner_*.log' 2>/dev/null | sort | tail -1 || true)
+  [[ -z "$log" ]] && return 0
+  awk '
+    /WRITE LINE: .*: Running job: /    { sub(/.*: Running job: /, ""); job = $0 }
+    /WRITE LINE: .* completed with result: / { job = "" }
+    END { sub(/\r$/, "", job); gsub(/\t/, " ", job); print job }' "$log" 2>/dev/null || true
+}
+
+# Refresh LIVE_TSV (one line per running local install). Sets globals
+# rather than printing so the job-name cache survives between ticks: the
+# log is read once per job, not once per redraw.
+LIVE_TSV=""
+JOB_NAME_CACHE=$'\n'
+_live_snapshot() {
+  local summary dir etime cpu rss tree wpid wsecs name rest cache=$'\n'
+  summary=$({ ps -axwwo pid=,ppid=,etime=,pcpu=,rss=,command= 2>/dev/null || true; } | _summarize_ps)
+  LIVE_TSV=""
+  while IFS= read -r rest; do
+    [[ -z "$rest" ]] && continue
+    # Tab is IFS whitespace, so `read` would merge empty fields; the
+    # only optional ones (worker pid/seconds) are last.
+    IFS=$'\t' read -r dir etime cpu rss tree wpid wsecs <<<"$rest"
+    name=""
+    if [[ -n "$wpid" ]]; then
+      if [[ "$JOB_NAME_CACHE" == *$'\n'"$wpid"$'\t'* ]]; then
+        name="${JOB_NAME_CACHE#*$'\n'"$wpid"$'\t'}"
+        name="${name%%$'\n'*}"
+      else
+        name=$(_job_name_from_log "$dir")
+      fi
+      [[ -n "$name" ]] && cache+="$wpid"$'\t'"$name"$'\n'
+      name="${name:-(unknown job)}"
     fi
-    if [[ -z "$match" ]]; then
-      echo "$line"
-      continue
-    fi
-    # LaunchAgent exists for this runner — it's local. Mark it as such
-    # so `stats` counts it correctly even when stopped.
-    pid=$(local_runner_pid "$match")
-    local version v_status
-    version=$(local_runner_version "$match")
-    v_status=$(runner_version_status "$version")
-    if [[ -z "$pid" ]]; then
-      jq -c --arg ver "${version:-}" --arg vs "$v_status" \
-        '. + {local: true, cpu_pct: null, rss_kb: null, jobs_active: null,
-              etime: null, runner_version: ($ver | select(. != "")),
-              version_status: $vs}' \
-        <<<"$line"
-      continue
-    fi
-    metrics=$(local_runner_metrics_for_pid "$pid")
-    local etime
-    IFS='|' read -r etime cpu rss jobs <<<"$metrics"
-    # Defensive: if ps emitted nothing (process exited between PID
-    # lookup and sampling), all metric fields will be empty.
-    if [[ -z "$cpu" && -z "$rss" ]]; then
-      jq -c --arg ver "${version:-}" --arg vs "$v_status" \
-        '. + {local: true, cpu_pct: null, rss_kb: null, jobs_active: null,
-              etime: null, runner_version: ($ver | select(. != "")),
-              version_status: $vs}' \
-        <<<"$line"
-      continue
-    fi
-    local job_info job_secs="" job_name=""
-    job_info=$(local_runner_job "$(local_runner_install_dir "$match")" "$pid")
-    [[ -n "$job_info" ]] && IFS='|' read -r job_secs job_name <<<"$job_info"
-    # A live worker outranks the API's `busy`, which lags by a few seconds.
-    jq -c --arg cpu "${cpu:-}" --arg rss "${rss:-}" --arg jobs "${jobs:-0}" \
-          --arg job "$job_name" --arg job_secs "$job_secs" \
-          --arg etime "${etime:-}" --arg ver "${version:-}" --arg vs "$v_status" \
-      '. + {cpu_pct: ($cpu | tonumber? // null),
-            rss_kb: ($rss | tonumber? // null),
-            jobs_active: ($jobs | tonumber? // 0),
-            etime: ($etime | select(. != "")),
-            runner_version: ($ver | select(. != "")),
-            version_status: $vs,
-            local: true}
-       + (if $job != "" then
-            {busy: true, job: $job, job_seconds: ($job_secs | tonumber? // null)}
-          else {} end)' \
-      <<<"$line"
-  done
+    LIVE_TSV+="$dir"$'\t'"$etime"$'\t'"$cpu"$'\t'"$rss"$'\t'"$tree"$'\t'"$wsecs"$'\t'"$name"$'\n'
+  done <<<"$summary"
+  JOB_NAME_CACHE="$cache"
+}
+
+# Live half: overlay LIVE_TSV on rows from stdin. $1 is the age of the
+# rows in seconds, used to keep remote job timers moving. With $2 set to
+# "sorted", busy runners come first and offline ones last.
+# Local processes outrank GitHub's status, which lags.
+apply_live() {
+  jq -cn --arg live "$LIVE_TSV" --argjson age "${1:-0}" --arg mode "${2:-}" '
+    ($live | split("\n") | map(select(. != "") | split("\t")
+      | {key: .[0], value: {etime: .[1], cpu_pct: (.[2] | tonumber),
+          rss_kb: (.[3] | tonumber),
+          jobs_active: ([(.[4] | tonumber) - 3, 0] | max),
+          busy: (.[6] != ""),
+          job: (if .[6] == "" then null else .[6] end),
+          job_seconds: (.[5] | tonumber? // null)}})
+      | from_entries) as $m
+    | [inputs
+       | if .local == true then
+           ($m[.install_dir // ""]) as $l
+           | if $l then . + $l
+             else . + {status: (if .status == "online" then "offline" else .status end),
+                       busy: false, cpu_pct: null, rss_kb: null, jobs_active: null,
+                       etime: null, job: null, job_seconds: null} end
+         elif .job_seconds != null then .job_seconds += $age
+         else . end]
+    | if $mode == "sorted" then
+        sort_by(if .busy == true then 0 elif .status == "online" then 1
+                elif .error then 2 else 3 end)
+      else . end
+    | .[]'
 }
 
 # Name the job on busy runners that local inspection couldn't cover
@@ -411,7 +512,7 @@ enrich_with_remote_jobs() {
   local rows repos repo ids id jobs_file
   rows=$(cat)
   [[ -z "$rows" ]] && return 0
-  repos=$(jq -rs '[.[] | select(.busy == true and (.job // "") == "") | .repo]
+  repos=$(jq -rs '[.[] | select(.busy == true and .local != true) | .repo]
                   | unique | .[]' <<<"$rows")
   if [[ -z "$repos" ]]; then
     printf '%s\n' "$rows"
@@ -434,33 +535,147 @@ enrich_with_remote_jobs() {
   done <<<"$repos"
   jq -c --slurpfile jobs "$jobs_file" '
     . as $r
-    | if .busy == true and (.job // "") == "" then
+    | if .busy == true and .local != true then
         (first($jobs[] | select(.repo == $r.repo and .runner == $r.name)) // null) as $j
         | if $j then . + {job: $j.job, job_seconds: $j.job_seconds} else . end
       else . end' <<<"$rows"
   rm -f "$jobs_file"
 }
 
-collect_remote_runners() {
-  # Args: list of repos. Outputs newline-delimited JSON to stdout.
-  # Each row is enriched with per-runner local-process metrics if the
-  # runner happens to be installed on this machine.
-  local repos=("$@")
+# ---------------------------------------------------------------------------
+# Last used
+# ---------------------------------------------------------------------------
+# GitHub has no "last used" field. Runners on this machine answer from
+# their own logs. For the rest we remember every time one is seen busy,
+# and `last-used` backfills from recent workflow runs.
+
+_last_used_path() {
+  echo "${XDG_CACHE_HOME:-$HOME/.cache}/gh-runner-status/last-used.tsv"
+}
+
+# Merge "repo<TAB>name<TAB>epoch" lines from stdin, keeping the newest.
+_last_used_merge() {
+  local new f tmp
+  new=$(cat)
+  [[ -z "$new" ]] && return 0
+  f=$(_last_used_path)
+  mkdir -p "$(dirname "$f")" 2>/dev/null || return 0
+  tmp=$(mktemp "${f}.XXXXXX" 2>/dev/null) || return 0
+  { cat "$f" 2>/dev/null || true; printf '%s\n' "$new"; } | awk -F'\t' '
+    NF == 3 && $3 ~ /^[0-9]+$/ { k = $1 "\t" $2; if ($3 + 0 > m[k] + 0) m[k] = $3 }
+    END { for (k in m) print k "\t" m[k] }' >"$tmp" && mv "$tmp" "$f"
+}
+
+enrich_with_last_used() {
+  local rows cache
+  rows=$(cat)
+  [[ -z "$rows" ]] && return 0
+  jq -r 'select(.busy == true and .local != true and .name)
+         | [.repo, .name, (now | floor)] | @tsv' <<<"$rows" | _last_used_merge
+  cache=$(cat "$(_last_used_path)" 2>/dev/null || true)
+  jq -c --arg cache "$cache" '
+    ($cache | split("\n") | map(split("\t") | select(length == 3)
+      | {key: "\(.[0])\t\(.[1])", value: (.[2] | tonumber)}) | from_entries) as $c
+    | $c["\(.repo)\t\(.name)"] as $seen
+    | . + {last_used: ([.last_used, $seen] | map(select(. != null)) | max)}' <<<"$rows"
+}
+
+# Walk recent workflow runs, newest first, until every runner in the
+# repo has been seen or the run limit is reached.
+scan_last_used() {
+  local repo="$1" limit="${2:-100}" names ids dir id n=0 found="" missing runs since
+  names=$(gh api "repos/${repo}/actions/runners" --paginate 2>/dev/null \
+    | jq -r '.runners[]?.name' 2>/dev/null || true)
+  [[ -z "$names" ]] && { echo "$repo: no runners found" >&2; return 0; }
+  runs=$(gh api "repos/${repo}/actions/runs?status=completed&per_page=${limit}" 2>/dev/null \
+    | jq -r '.workflow_runs[]? | "\(.id) \(.created_at // "" | .[0:10])"' 2>/dev/null || true)
+  ids=$(awk '{print $1}' <<<"$runs")
+  since=$(awk 'END {print $2}' <<<"$runs")
+  missing="$names"
+  dir=$(mktemp -d)
+  while IFS= read -r id; do
+    [[ -z "$id" ]] && continue
+    gh api "repos/${repo}/actions/runs/${id}/jobs?per_page=100" </dev/null >"$dir/$id" 2>/dev/null &
+    n=$((n + 1))
+    (( n % 8 == 0 )) || continue
+    wait
+    found=$(jq -r '.jobs[]?.runner_name // empty' "$dir"/* 2>/dev/null | sort -u || true)
+    missing=$(grep -vxF -f <(printf '%s\n' "${found:-/}") <<<"$names" || true)
+    [[ -z "$missing" ]] && break
+  done <<<"$ids"
+  wait
+  if (( n > 0 )); then
+    found=$(jq -r '.jobs[]?.runner_name // empty' "$dir"/* 2>/dev/null | sort -u || true)
+    missing=$(grep -vxF -f <(printf '%s\n' "${found:-/}") <<<"$names" || true)
+    { jq -r --arg repo "$repo" --arg names "$names" '
+        ($names | split("\n")) as $n
+        | .jobs[]? | select(.completed_at != null and .runner_name != null)
+        | select(.runner_name as $r | $n | index($r))
+        | [$repo, .runner_name, (.completed_at | fromdateiso8601)] | @tsv' \
+        "$dir"/* 2>/dev/null || true; } | _last_used_merge
+  fi
+  rm -rf "$dir"
+  echo "$repo: checked $n recent runs" >&2
+  if [[ -n "$missing" ]]; then
+    echo "  no jobs since ${since:-then}: $(paste -sd, - <<<"$missing" | sed 's/,/, /g')" >&2
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Hosts
+# ---------------------------------------------------------------------------
+# GitHub doesn't report which machine a runner lives on. Installs found
+# here get this machine's name; others come from an optional file of
+# "PATTERN HOST" lines (shell globs, first match wins).
+enrich_with_hosts() {
+  local rows file here name host pat map=""
+  rows=$(cat)
+  [[ -z "$rows" ]] && return 0
+  file="$(config_dir)/hosts"
+  here=${HOSTNAME%%.*}
+  if [[ -f "$file" ]]; then
+    while IFS= read -r name; do
+      while read -r pat host || [[ -n "$pat" ]]; do
+        [[ -z "$pat" || "$pat" == \#* ]] && continue
+        # shellcheck disable=SC2053 # the pattern is meant to glob
+        if [[ "$name" == $pat ]]; then map+="$name"$'\t'"$host"$'\n'; break; fi
+      done <"$file"
+    done < <(jq -r '.name // empty' <<<"$rows")
+  fi
+  jq -c --arg map "$map" --arg here "${here:-this machine}" '
+    ($map | split("\n") | map(split("\t") | select(length == 2)
+      | {key: .[0], value: .[1]}) | from_entries) as $h
+    | . + {host: ($h[.name // ""] // (if .local == true then $here else null end))}' <<<"$rows"
+}
+
+# Slow half: everything except live process stats.
+collect_base_rows() {
+  local repos=("$@") repo dir i=0 f
   for repo in "${repos[@]}"; do
     validate_repo "$repo" || return 1
   done
-  tmpdir=$(mktemp -d)
-  local i=0
+  dir=$(mktemp -d)
   for repo in "${repos[@]}"; do
-    fetch_runners "$repo" >"$tmpdir/$i" &
+    fetch_runners "$repo" >"$dir/$i" &
     i=$((i + 1))
   done
   wait
-  for f in "$tmpdir"/*; do
+  for f in "$dir"/*; do
     [[ -s "$f" ]] || continue
     cat "$f"
     echo
-  done | enrich_with_local_metrics | enrich_with_remote_jobs
+  done | enrich_with_local_meta | enrich_with_remote_jobs \
+       | enrich_with_last_used | enrich_with_hosts
+  rm -rf "$dir"
+}
+
+# One-shot view: newline-delimited JSON, one row per runner.
+collect_remote_runners() {
+  local rows
+  rows=$(collect_base_rows "$@") || return 1
+  [[ -z "$rows" ]] && return 0
+  _live_snapshot
+  apply_live <<<"$rows"
 }
 
 render_table() {
@@ -474,7 +689,7 @@ render_table() {
   # handles column-width measurement and ANSI coloring in one stream.
   # Avoids spawning ~5 jq processes per runner (was 500+ for 100 runners).
   local color_enabled=0
-  [[ -t 1 ]] && color_enabled=1
+  [[ -t 1 || "${TABLE_COLOR:-0}" == "1" ]] && color_enabled=1
 
   # Status icons add a glanceable signal column that pairs with the
   # text status. Disabled with NO_ICONS=1 for environments that don't
@@ -497,6 +712,15 @@ render_table() {
            elif .job_seconds >= 60 then " \(.job_seconds / 60 | floor)m"
            else " \(.job_seconds)s" end)
       end;
+    def used_label:
+      if .busy == true then "now"
+      elif .last_used == null then "-"
+      else ((now - .last_used) | if . < 0 then 0 else . end) as $s
+        | if $s < 60 then "just now"
+          elif $s < 3600 then "\($s / 60 | floor)m ago"
+          elif $s < 86400 then "\($s / 3600 | floor)h ago"
+          else "\($s / 86400 | floor)d ago" end
+      end;
     .[] |
     [
       (.repo // "?"),
@@ -509,7 +733,9 @@ render_table() {
       (.runner_version // ""),
       (.version_status // ""),
       (if .labels then (.labels | join(",")) else "-" end),
-      job_label
+      job_label,
+      used_label,
+      (.host // "-" | gsub("[[:cntrl:]]"; ""))
     ] | @tsv' <<<"$rows" \
   | awk -F'\t' \
         -v color="$color_enabled" \
@@ -518,7 +744,7 @@ render_table() {
         -v c_err="${THEME_ERR:-}" \
         -v c_warn="${THEME_WARN:-}" \
         -v c_reset="${THEME_RESET:-}" '
-    BEGIN { wr=4; wn=4; ws=6; wb=4; wj=3; wu=6; wc=3; wm=3; wv=7 }
+    BEGIN { wr=4; wn=4; ws=6; wb=4; wj=3; wl=9; wh=4; wu=6; wc=3; wm=3; wv=7 }
     function fmt_kb(kb) {
       if (kb == "" || kb == 0) return "-"
       if (kb >= 1048576) return sprintf("%.1fG", kb/1048576)
@@ -551,17 +777,19 @@ render_table() {
       if (status == "error")   return "⚠"
       return "•"
     }
-    NF < 11 { next }
+    NF < 13 { next }
     {
       $5 = fmt_etime($5)
       $7 = fmt_kb($7)
       $8 = fmt_version($8, $9)
-      lines[NR] = $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 "\t" $10 "\t" $11
+      lines[NR] = $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 "\t" $10 "\t" $11 "\t" $12 "\t" $13
       if (length($1) > wr) wr = length($1)
       if (length($2) > wn) wn = length($2)
       if (length($3) > ws) ws = length($3)
       if (length($4) > wb) wb = length($4)
       if (length($11) > wj) wj = length($11)
+      if (length($12) > wl) wl = length($12)
+      if (length($13) > wh) wh = length($13)
       if (length($5) > wu) wu = length($5)
       if (length($6) > wc) wc = length($6)
       if (length($7) > wm) wm = length($7)
@@ -569,10 +797,11 @@ render_table() {
     }
     END {
       hdr_icon = icons ? "  " : ""
-      printf "%s%-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
-        hdr_icon, wr, "REPO", wn, "NAME", ws, "STATUS", wb, "BUSY", wj, "JOB", \
+      printf "%s%-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
+        hdr_icon, wr, "REPO", wn, "NAME", wh, "HOST", ws, "STATUS", wb, "BUSY", \
+        wj, "JOB", wl, "LAST USED", \
         wu, "UPTIME", wc, "CPU", wm, "MEM", wv, "VERSION", "LABELS"
-      total = (icons ? 4 : 0) + wr + wn + ws + wb + wj + wu + wc + wm + wv + 28
+      total = (icons ? 4 : 0) + wr + wn + ws + wb + wj + wl + wh + wu + wc + wm + wv + 32
       for (i = 0; i < total; i++) printf "-"
       printf "\n"
       for (i = 1; i <= NR; i++) {
@@ -586,9 +815,9 @@ render_table() {
         }
         ic = icon_for(f[3])
         if (icons) printf "%s%s ", c, ic
-        printf "%s%-*s%s  %-*s  %s%-*s%s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
-          (icons ? r : ""), wr, f[1], "", wn, f[2], c, ws, f[3], r, \
-          wb, f[4], wj, f[10], wu, f[5], wc, f[6], wm, f[7], wv, f[8], f[9]
+        printf "%s%-*s%s  %-*s  %-*s  %s%-*s%s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
+          (icons ? r : ""), wr, f[1], "", wn, f[2], wh, f[12], c, ws, f[3], r, \
+          wb, f[4], wj, f[10], wl, f[11], wu, f[5], wc, f[6], wm, f[7], wv, f[8], f[9]
       }
     }'
 }
@@ -872,40 +1101,6 @@ local_runner_metrics_for_pid() {
   '
 }
 
-# Print "seconds|job name" for the job a local runner is executing, or
-# nothing when idle. The live Runner.Worker process is the proof that a
-# job is running (a killed runner never logs completion); the listener
-# log supplies the name.
-local_runner_job() {
-  local dir="$1" pid="$2"
-  [[ -z "$dir" || -z "$pid" ]] && return 0
-  local pid_list seconds
-  pid_list=$(_pids_under "$pid" | awk 'NF' | paste -sd, -)
-  [[ -z "$pid_list" ]] && return 0
-  seconds=$({ ps -o etime=,command= -p "$pid_list" 2>/dev/null || true; } | awk '
-    !found && /(^|[\/ ])Runner\.Worker( spawnclient|$)/ {
-      found = 1
-      days = 0; t = $1
-      if (split(t, a, "-") == 2) { days = a[1]; t = a[2] }
-      n = split(t, b, ":"); secs = 0
-      for (i = 1; i <= n; i++) secs = secs * 60 + b[i]
-      print days * 86400 + secs
-    }')
-  [[ -z "$seconds" ]] && return 0
-
-  # Log names embed a UTC timestamp, so a name sort is chronological.
-  # Trailing slash: _diag may be a symlink to another volume.
-  local log name=""
-  log=$(find "$dir/_diag/" -maxdepth 1 -name 'Runner_*.log' 2>/dev/null | sort | tail -1 || true)
-  if [[ -n "$log" ]]; then
-    name=$(awk '
-      /WRITE LINE: .*: Running job: /    { sub(/.*: Running job: /, ""); job = $0 }
-      /WRITE LINE: .* completed with result: / { job = "" }
-      END { sub(/\r$/, "", job); print job }' "$log" 2>/dev/null || true)
-  fi
-  printf '%s|%s\n' "$seconds" "${name:-(unknown job)}"
-}
-
 # Format kilobyte count as "45M" or "1.2G" for compact display.
 fmt_rss() {
   local kb="$1"
@@ -961,6 +1156,105 @@ list_local_runners() {
       return 1
       ;;
   esac
+}
+
+# `remove [OWNER/REPO] NAME_OR_ID [--yes]` — unregister a runner from
+# GitHub. For one installed here, also stop and uninstall its background
+# service (which would otherwise keep retrying a dead registration). The
+# runner's folder is never deleted.
+remove_runner() {
+  local yes=0 args=() a
+  for a in "$@"; do
+    case "$a" in
+      -y|--yes) yes=1 ;;
+      *) args+=("$a") ;;
+    esac
+  done
+  local repos=() target="" r
+  case "${#args[@]}" in
+    1)
+      target="${args[0]}"
+      while IFS= read -r r; do
+        [[ -n "$r" ]] && repos+=("$r")
+      done < <(read_config_optional "${CONFIG_FILE:-$(config_path)}")
+      ;;
+    2) repos=("${args[0]}"); target="${args[1]}" ;;
+  esac
+  if [[ -z "$target" || "$target" == */* || ${#repos[@]} -eq 0 ]]; then
+    echo "error: remove needs a runner name or id" >&2
+    echo "usage: remove [OWNER/REPO] RUNNER_NAME_OR_ID [--yes]" >&2
+    return 2
+  fi
+
+  local matches="" found json
+  for r in "${repos[@]}"; do
+    validate_repo "$r" || return 2
+    if ! json=$(gh api "repos/${r}/actions/runners" --paginate 2>/dev/null); then
+      echo "error: could not list runners in $r" >&2
+      return 1
+    fi
+    found=$(jq -r --arg t "$target" --arg repo "$r" '.runners[]
+      | select(.name == $t or (.id | tostring) == $t)
+      | [$repo, .id, .busy, .status, .name] | @tsv' <<<"$json")
+    [[ -n "$found" ]] && matches+="$found"$'\n'
+  done
+  matches="${matches%$'\n'}"
+  if [[ -z "$matches" ]]; then
+    echo "error: no runner named '$target' in ${repos[*]}" >&2
+    return 1
+  fi
+  if [[ "$matches" == *$'\n'* ]]; then
+    echo "error: '$target' matches more than one runner; use: remove OWNER/REPO NAME" >&2
+    return 1
+  fi
+
+  local repo id busy status name label dir
+  IFS=$'\t' read -r repo id busy status name <<<"$matches"
+  if [[ "$busy" == "true" ]]; then
+    echo "error: $name is running a job; wait for it to finish or stop it first" >&2
+    return 1
+  fi
+  label="actions.runner.${repo//\//-}.${name}"
+  dir=""
+  if list_local_runners 2>/dev/null | grep -Fxq "$label"; then
+    dir=$(local_runner_install_dir "$label")
+  fi
+
+  echo "This unregisters $name ($status) from $repo."
+  if [[ -n "$dir" ]]; then
+    echo "It also stops and uninstalls its service on this machine."
+    echo "The folder $dir is kept."
+  else
+    echo "It isn't installed on this machine, so any service on its own host stays there."
+  fi
+  if [[ $yes -ne 1 ]]; then
+    if [[ ! -t 0 ]]; then
+      echo "error: not a terminal; pass --yes to confirm" >&2
+      return 2
+    fi
+    local answer=""
+    printf 'Type the runner name to confirm: '
+    IFS= read -r answer || true
+    if [[ "$answer" != "$name" ]]; then
+      echo "cancelled; nothing was changed"
+      return 0
+    fi
+  fi
+
+  if ! gh api "repos/${repo}/actions/runners/${id}" -X DELETE >/dev/null 2>&1; then
+    echo "error: GitHub refused to remove $name; nothing was changed" >&2
+    return 1
+  fi
+  echo "unregistered $name from $repo"
+  [[ -z "$dir" ]] && return 0
+  if [[ "$(detect_os)" == "macos" && -x "$dir/svc.sh" ]] \
+     && ( cd "$dir" && ./svc.sh uninstall ) >/dev/null 2>&1; then
+    echo "service uninstalled; folder kept at $dir"
+  else
+    echo "warning: could not uninstall the service. Run it by hand:" >&2
+    echo "  cd '$dir' && sudo ./svc.sh stop && sudo ./svc.sh uninstall   (no sudo on macOS)" >&2
+    return 1
+  fi
 }
 
 # Accept a short runner name (e.g. `runner-1`) or a full LaunchAgent
@@ -2044,50 +2338,30 @@ EOF
       ;;
 
     remove)
-      # `remove OWNER/REPO RUNNER_NAME_OR_ID` — deregisters a runner from
-      # GitHub via the API. Does NOT touch local files; the user can run
-      # \`gh runner-status stop\` then delete the runner directory if they
-      # also want to clean up local install artifacts.
-      if [[ ${#positional[@]} -lt 2 ]]; then
-        echo "error: remove requires owner/repo and runner-name-or-id" >&2
-        echo "usage: remove OWNER/REPO RUNNER_NAME_OR_ID" >&2
-        return 2
-      fi
-      local repo="${positional[0]}"
-      local target="${positional[1]}"
-      validate_repo "$repo" || return 2
+      remove_runner ${positional[@]:+"${positional[@]}"} || return $?
+      ;;
 
-      # Resolve name → id (and id → name when caller gave an id, so the
-      # cleanup hint can build a correct LaunchAgent label).
-      local runner_id runner_name
-      local runners_json
-      runners_json=$(gh api "repos/${repo}/actions/runners" --paginate 2>/dev/null || echo '{"runners":[]}')
-      if [[ "$target" =~ ^[0-9]+$ ]]; then
-        runner_id="$target"
-        runner_name=$(jq -r --argjson id "$target" '.runners[] | select(.id == $id) | .name' <<<"$runners_json" | head -1)
+    last-used)
+      # `last-used [REPOS...]` — backfill last-used times, then list.
+      local repos=()
+      if [[ ${#positional[@]} -gt 0 ]]; then
+        repos=("${positional[@]}")
       else
-        runner_id=$(jq -r --arg n "$target" '.runners[] | select(.name == $n) | .id' <<<"$runners_json" | head -1)
-        runner_name="$target"
-        if [[ -z "$runner_id" ]]; then
-          echo "error: no runner named '$target' in $repo" >&2
-          echo "tip: list runners with \`gh runner-status $repo\`" >&2
-          return 1
-        fi
+        while IFS= read -r r; do
+          [[ -n "$r" ]] && repos+=("$r")
+        done < <(read_config_optional "${CONFIG_FILE:-$(config_path)}")
       fi
-
-      if ! gh api "repos/${repo}/actions/runners/${runner_id}" -X DELETE >/dev/null 2>&1; then
-        echo "error: failed to deregister runner $runner_id from $repo" >&2
+      if [[ ${#repos[@]} -eq 0 ]]; then
+        echo "error: no repos given for last-used" >&2
         return 1
       fi
-      echo "deregistered runner ${runner_name:-$target} ($runner_id) from $repo"
-      echo "note: local files (LaunchAgent, runner directory) are untouched."
-      echo "      to fully uninstall locally:"
-      if [[ -n "$runner_name" ]]; then
-        echo "        gh runner-status stop actions.runner.${repo//\//-}.${runner_name}"
-      else
-        echo "        gh runner-status stop actions.runner.${repo//\//-}.<runner-name>"
-      fi
-      echo "        rm -rf <runner_install_dir>"
+      local repo
+      for repo in "${repos[@]}"; do
+        validate_repo "$repo" || return 2
+      done
+      echo "checking recent workflow runs..." >&2
+      for repo in "${repos[@]}"; do scan_last_used "$repo"; done
+      dispatch_subcommand list "${repos[@]}"
       ;;
 
     watch)
@@ -2169,6 +2443,8 @@ Dashboard keys (single keystroke, no Enter):
   r           Refresh now (instead of waiting for the timer)
   c           Command mode — type any command, then [Enter]
   a           Quick "add OWNER/REPO" — same as c with `add ` pre-filled
+  d           Delete a runner — asks for its name, then to confirm
+  u           Look up when each runner was last used
   h, ?        This help
   q, Ctrl-D   Quit
 
@@ -2187,7 +2463,8 @@ Commands you can type in command mode (`c` then a line):
   watch [SECONDS]      Auto-refresh interval (default 30s)
   notify               Send Telegram alert if any runner is offline
   add OWNER/REPO       Get registration token + setup instructions
-  remove OWNER/REPO N  Deregister a runner from the repo
+  remove NAME          Unregister a runner (asks to confirm)
+  last-used            Look up when each runner last ran a job
   stats                Aggregate fleet view
   help                 This help
   quit                 Exit
@@ -2280,15 +2557,17 @@ render_repl_footer() {
   local has_color="$1"
   local refresh="${2:-30}"
   if [[ $has_color -eq 1 ]]; then
-    printf '%s─ refreshing every %ss • %s' "$THEME_RULE" "$refresh" "$THEME_RESET"
+    printf '%s─ live • GitHub every %ss • %s' "$THEME_RULE" "$refresh" "$THEME_RESET"
     printf '%s[r]%s%sefresh %s' "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
     printf '%s[c]%s%sommand %s' "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
     printf '%s[a]%s%sdd %s'     "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
+    printf '%s[d]%s%selete %s'  "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
+    printf '%s[u]%s%ssed %s'    "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
     printf '%s[t]%s%sheme %s'   "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
     printf '%s[h]%s%selp %s'    "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
     printf '%s[q]%s%suit%s\n'   "$THEME_HOTKEY" "$THEME_RESET" "$THEME_HOTKEY_LBL" "$THEME_RESET"
   else
-    printf -- '- refreshing every %ss • [r]efresh [c]ommand [a]dd [t]heme [h]elp [q]uit\n' "$refresh"
+    printf -- '- live • GitHub every %ss • [r]efresh [c]ommand [a]dd [d]elete [u]sed [t]heme [h]elp [q]uit\n' "$refresh"
   fi
 }
 
@@ -2320,7 +2599,7 @@ _dashboard_refresh_cache() {
     DASHBOARD_CACHE_STATUS="no_config"
     return 0
   fi
-  if DASHBOARD_ROWS_CACHE=$(collect_remote_runners "${repos[@]}" 2>&1); then
+  if DASHBOARD_ROWS_CACHE=$(collect_base_rows "${repos[@]}" 2>/dev/null); then
     DASHBOARD_CACHE_STATUS="ok"
   else
     DASHBOARD_ROWS_CACHE=""
@@ -2328,28 +2607,90 @@ _dashboard_refresh_cache() {
   fi
 }
 
+# "1 busy · 4 idle · 14 offline" plus this machine's load.
+_dashboard_summary() {
+  jq -rs --arg age "$1" --arg load "$(host_load_avg)" '
+    def n(f): [.[] | select(f)] | length;
+    "  \(n(.busy == true)) busy • \(n(.status == "online" and .busy != true)) idle • \(n(.status == "offline")) offline"
+    + (if n(.error) > 0 then " • \(n(.error)) repo error(s)" else "" end)
+    + "   runners here: \([.[] | .cpu_pct // 0] | add // 0 | floor)% CPU, \(([.[] | .rss_kb // 0] | add // 0) / 1024 | floor)M"
+    + "   load \($load)   GitHub data \($age)s old"'
+}
+
+# Draw a full frame in one write, over the previous one. No clear-screen
+# first, so there is no flicker.
+_dashboard_paint() {
+  local has_color="$1" refresh="$2" frame
+  [[ "$DASHBOARD_CACHE_STATUS" == "ok" ]] && _live_snapshot
+  if [[ $has_color -eq 1 ]]; then
+    DASHBOARD_LINES=$(stty size 2>/dev/null | awk '{print $1}')
+    frame=$(render_dashboard "$has_color" "$refresh")
+    printf '\033[H%s\033[K\n\033[J' "${frame//$'\n'/$'\033[K\n'}"
+  else
+    render_dashboard "$has_color" "$refresh"
+  fi
+}
+
+# Poll GitHub in the background so key presses and local stats never
+# wait on the network. The result lands by rename, so a half-written
+# file is never read. A failed poll keeps the last good data on screen.
+DASHBOARD_DIR=""
+DASHBOARD_FETCH_PID=""
+_dashboard_fetch_start() {
+  [[ -n "$DASHBOARD_FETCH_PID" ]] && return 0
+  [[ -n "$DASHBOARD_DIR" ]] || DASHBOARD_DIR=$(mktemp -d)
+  local out="$DASHBOARD_DIR/rows"
+  rm -f "$out"
+  (
+    trap - EXIT
+    _dashboard_refresh_cache
+    printf '%s\n%s\n' "$DASHBOARD_CACHE_STATUS" "$DASHBOARD_ROWS_CACHE" >"$out.tmp"
+    mv "$out.tmp" "$out"
+  ) </dev/null >/dev/null 2>&1 &
+  DASHBOARD_FETCH_PID=$!
+}
+_dashboard_fetch_poll() {
+  [[ -n "$DASHBOARD_FETCH_PID" ]] || return 0
+  kill -0 "$DASHBOARD_FETCH_PID" 2>/dev/null && return 0
+  wait "$DASHBOARD_FETCH_PID" 2>/dev/null || true
+  DASHBOARD_FETCH_PID=""
+  DASHBOARD_CACHE_AT=$SECONDS
+  [[ -s "$DASHBOARD_DIR/rows" ]] || return 0
+  local data status
+  data=$(cat "$DASHBOARD_DIR/rows")
+  status="${data%%$'\n'*}"
+  [[ "$status" == "fetch_error" && "$DASHBOARD_CACHE_STATUS" == "ok" ]] && return 0
+  DASHBOARD_CACHE_STATUS="$status"
+  DASHBOARD_ROWS_CACHE=""
+  [[ "$data" == *$'\n'* ]] && DASHBOARD_ROWS_CACHE="${data#*$'\n'}"
+  return 0
+}
+
 render_dashboard() {
   local has_color="$1"
   local refresh="${2:-30}"
-  if [[ $has_color -eq 1 ]]; then
-    printf '\033[H\033[2J' 2>/dev/null || true
-  fi
   render_repl_banner "$has_color"
   echo
 
   case "${DASHBOARD_CACHE_STATUS:-no_config}" in
     ok)
-      render_table "$DASHBOARD_ROWS_CACHE"
-      local age=$(( SECONDS - ${DASHBOARD_CACHE_AT:-$SECONDS} ))
-      if [[ $has_color -eq 1 && $age -gt 0 ]]; then
-        local until=$(( refresh - age ))
-        (( until < 0 )) && until=0
-        printf '\033[2m  (data %ds old; auto-refresh in %ds, [r] to force)\033[0m\n' "$age" "$until"
-      fi
+      local age=$(( SECONDS - ${DASHBOARD_CACHE_AT:-$SECONDS} )) rows
+      rows=$(apply_live "$age" sorted <<<"$DASHBOARD_ROWS_CACHE")
+      _dashboard_summary "$age" <<<"$rows"
+      echo
+      # Keep the frame inside the window so redraws don't scroll. Busy
+      # runners sort first, so any cropped rows are idle or offline.
+      local max=$(( ${DASHBOARD_LINES:-0} - 8 ))
+      (( max < 5 )) && max=1000
+      TABLE_COLOR="$has_color" render_table "$rows" | awk -v max="$max" '
+        NR <= max { print } END { if (NR > max) printf "  ... %d more\n", NR - max }'
       ;;
     fetch_error)
       # shellcheck disable=SC2016 # backticks intentional in the hint
       printf '\033[33m(could not fetch runner status — check `gh auth status` and try [r])\033[0m\n'
+      ;;
+    loading)
+      echo "loading runners..."
       ;;
     no_config|*)
       local cfg="${CONFIG_FILE:-$(config_path)}"
@@ -2418,7 +2759,7 @@ handle_repl_line() {
         a)    words[0]="add" ;;
       esac
       case "${words[0]}" in
-        list|status|local|start|stop|restart|logs|notify|watch|add|remove|stats|update|doctor|info|setup|theme)
+        list|status|local|start|stop|restart|logs|notify|watch|add|remove|stats|update|doctor|info|setup|theme|last-used)
           dispatch_subcommand "${words[@]}" || true
           ;;
         *)
@@ -2510,7 +2851,11 @@ dashboard_loop() {
 
   trap 'echo; DASHBOARD_QUIT=1' INT
 
-  _dashboard_refresh_cache
+  local tick="${GH_RUNNER_STATUS_TICK:-2}"
+  [[ "$tick" =~ ^[1-9][0-9]*$ ]] || tick=2
+  DASHBOARD_CACHE_STATUS="loading"
+  [[ $has_color -eq 1 ]] && printf '\033[H\033[2J'
+  _dashboard_fetch_start
 
   while [[ $DASHBOARD_QUIT -eq 0 ]]; do
     # Expire pending quit after 3s.
@@ -2519,7 +2864,12 @@ dashboard_loop() {
       quit_pending_reason=""
     fi
 
-    render_dashboard "$has_color" "$refresh"
+    _dashboard_fetch_poll
+    if (( SECONDS - DASHBOARD_CACHE_AT >= refresh )); then
+      _dashboard_fetch_start
+    fi
+    _screen_enter
+    _dashboard_paint "$has_color" "$refresh"
 
     # If a quit is pending, surface the confirm hint right above the
     # input line so the user sees how to confirm or back out.
@@ -2531,20 +2881,20 @@ dashboard_loop() {
       fi
     fi
 
-    local age=$(( SECONDS - DASHBOARD_CACHE_AT ))
-    local remaining=$(( refresh - age ))
-
-    if (( remaining <= 0 )); then
-      _dashboard_refresh_cache
-      quit_pending_at=0; quit_pending_reason=""
-      continue
-    fi
-
+    # Redraw sooner while a fetch is in flight so results show promptly.
+    local wait_for=$tick
+    [[ -n "$DASHBOARD_FETCH_PID" ]] && wait_for=1
     local key="" rc=0
     local read_started=$SECONDS
-    read -rsn 1 -t "$remaining" key
-    rc=$?
+    # `|| rc=$?`: a timeout is a non-zero return, which under `set -e`
+    # would otherwise kill the dashboard on its first tick.
+    IFS= read -rsn 1 -t "$wait_for" key || rc=$?
     local read_elapsed=$(( SECONDS - read_started ))
+    # Timeout: bash 4+ returns >128; bash 3.2 returns 1, same as EOF, so
+    # tell them apart by whether we actually waited.
+    if (( rc > 128 || (rc == 1 && read_elapsed >= 1) )); then
+      continue
+    fi
 
     # `read -t` returns rc=1 on EOF/closed stdin. That can happen
     # for many reasons besides a deliberate Ctrl-D press (terminal
@@ -2597,21 +2947,41 @@ dashboard_loop() {
         fi
         ;;
       r|R)
-        _dashboard_refresh_cache
+        _dashboard_fetch_start
         quit_pending_at=0; quit_pending_reason=""
         ;;
       h|H|"?")
         quit_pending_at=0; quit_pending_reason=""
+        _screen_leave
+        printf '\n'
         repl_help
         _pause_for_keypress "$has_color"
         ;;
       c|C)
         quit_pending_at=0; quit_pending_reason=""
+        _screen_leave
         prompt_and_run "$has_color"
+        _dashboard_fetch_start
         ;;
       a|A)
         quit_pending_at=0; quit_pending_reason=""
+        _screen_leave
         prompt_and_run "$has_color" "add "
+        _dashboard_fetch_start
+        ;;
+      d|D)
+        quit_pending_at=0; quit_pending_reason=""
+        _screen_leave
+        prompt_and_run "$has_color" "remove "
+        _dashboard_fetch_start
+        ;;
+      u|U)
+        quit_pending_at=0; quit_pending_reason=""
+        _screen_leave
+        echo
+        handle_repl_line "$has_color" "last-used"
+        _pause_for_keypress "$has_color"
+        _dashboard_fetch_start
         ;;
       t|T)
         # Cycle through themes: dark → neon → light → dark.
@@ -2629,9 +2999,7 @@ dashboard_loop() {
         dlog "theme cycle: $cur -> $next"
         ;;
       "")
-        # Timeout — refresh and clear any pending-quit so the hint
-        # doesn't linger across the auto-refresh cycle.
-        _dashboard_refresh_cache
+        # Bare Enter: just redraw.
         quit_pending_at=0; quit_pending_reason=""
         ;;
       *)
@@ -2648,6 +3016,11 @@ dashboard_loop() {
   done
 
   trap - INT
+  if [[ -n "$DASHBOARD_FETCH_PID" ]]; then
+    kill "$DASHBOARD_FETCH_PID" 2>/dev/null || true
+    wait "$DASHBOARD_FETCH_PID" 2>/dev/null || true
+  fi
+  _screen_leave
   if [[ $has_color -eq 1 ]]; then
     printf '\033[2mbye!\033[0m\n'
   else
@@ -2700,6 +3073,7 @@ main() {
         fi
         shift ;;
       --) shift; while [[ $# -gt 0 ]]; do args+=("$1"); shift; done ;;
+      -y|--yes) args+=("$1"); shift ;;
       -*) echo "error: unknown option '$1'" >&2; exit 2 ;;
       *) args+=("$1"); shift ;;
     esac
@@ -2717,7 +3091,7 @@ main() {
     subcommand="list"
   else
     case "${args[0]}" in
-      list|status|local|start|stop|restart|logs|notify|watch|add|remove|stats|update|doctor|info|setup|theme)
+      list|status|local|start|stop|restart|logs|notify|watch|add|remove|stats|update|doctor|info|setup|theme|last-used)
         subcommand="${args[0]}"
         positional=("${args[@]:1}")
         ;;

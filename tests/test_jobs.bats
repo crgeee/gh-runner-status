@@ -11,56 +11,27 @@ setup() {
   eval "$bats_exit_trap"
   DIR="$BATS_TEST_TMPDIR/runner"
   mkdir -p "$DIR/_diag"
-  WORKER_PID=""
-}
-
-teardown() {
-  [[ -z "$WORKER_PID" ]] || kill "$WORKER_PID" 2>/dev/null || true
-}
-
-start_worker() {
-  bash -c 'exec -a "/opt/r/bin/Runner.Worker spawnclient" sleep 30' 3>&- &
-  WORKER_PID=$!
-  local _i
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    ps -o command= -p "$WORKER_PID" | grep -q '^/opt/r/bin/Runner.Worker spawnclient' && return 0
-    sleep 0.1
-  done
-  return 1
 }
 
 log_line() { echo "[t INFO Terminal] WRITE LINE: 2026-01-01 00:00:00Z: $1" >>"$DIR/_diag/${2:-Runner_20260101-000000-utc.log}"; }
 
-@test "local_runner_job: names the job while a worker is alive" {
-  start_worker
+@test "job name: the last job started and not completed" {
   log_line "Running job: old"
   log_line "Job old completed with result: Succeeded"
   log_line "Running job: coverage (api)"
-  run local_runner_job "$DIR" "$WORKER_PID"
-  [ "$status" -eq 0 ]
-  [[ "$output" =~ ^[0-9]+\|coverage\ \(api\)$ ]]
+  [ "$(_job_name_from_log "$DIR")" = "coverage (api)" ]
 }
 
-@test "local_runner_job: silent without a worker, even if the log never closed the job" {
-  log_line "Running job: killed midway"
-  run local_runner_job "$DIR" "$$"
-  [ "$status" -eq 0 ]
-  [ -z "$output" ]
+@test "job name: empty once the job completed" {
+  log_line "Running job: old"
+  log_line "Job old completed with result: Failed"
+  [ -z "$(_job_name_from_log "$DIR")" ]
 }
 
-@test "local_runner_job: reads the newest log" {
-  start_worker
+@test "job name: reads the newest log" {
   log_line "Running job: stale"
   log_line "Running job: current" Runner_20260102-000000-utc.log
-  run local_runner_job "$DIR" "$WORKER_PID"
-  [[ "$output" == *"|current" ]]
-}
-
-@test "local_runner_job: worker without a log still reports busy" {
-  start_worker
-  run local_runner_job "$DIR" "$WORKER_PID"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"|(unknown job)" ]]
+  [ "$(_job_name_from_log "$DIR")" = "current" ]
 }
 
 @test "enrich_with_remote_jobs: matches a busy runner to its job" {
@@ -83,7 +54,7 @@ log_line() { echo "[t INFO Terminal] WRITE LINE: 2026-01-01 00:00:00Z: $1" >>"$D
 
 @test "enrich_with_remote_jobs: no API calls when nothing needs a lookup" {
   gh() { echo called >>"$BATS_TEST_TMPDIR/calls"; }
-  rows='{"repo":"a/b","name":"r1","busy":true,"job":"known"}
+  rows='{"repo":"a/b","name":"r1","busy":true,"local":true}
 {"repo":"a/b","name":"r2","busy":false}'
   out=$(enrich_with_remote_jobs <<<"$rows")
   [ "$out" = "$rows" ]

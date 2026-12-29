@@ -84,7 +84,7 @@ setup() {
   cfg=$(mktemp)
   echo "acme/api" > "$cfg"
   CONFIG_FILE="$cfg"
-  collect_remote_runners() {
+  collect_base_rows() {
     echo '{"repo":"acme/api","name":"r1","status":"online","busy":false,"labels":[]}'
   }
   _dashboard_refresh_cache
@@ -98,7 +98,7 @@ setup() {
   cfg=$(mktemp)
   echo "acme/api" > "$cfg"
   CONFIG_FILE="$cfg"
-  collect_remote_runners() {
+  collect_base_rows() {
     echo "boom" >&2
     return 1
   }
