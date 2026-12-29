@@ -12,6 +12,15 @@ file automatically. The "Unreleased" section is what release-please
 will roll into the next tagged release.
 -->
 
+## [0.3.8](https://github.com/crgeee/gh-runner-status/compare/v0.3.7...v0.3.8) (2026-12-29)
+
+
+### Features
+
+* live dashboard with last used, hosts, and confirmed deletes ([#19](https://github.com/crgeee/gh-runner-status/issues/19)) ([1e2d077](https://github.com/crgeee/gh-runner-status/commit/1e2d077a076829d6745a8076523dd9e1796300e4))
+* select runners with arrow keys, show waiting runs and CPU trend ([#21](https://github.com/crgeee/gh-runner-status/issues/21)) ([c320df4](https://github.com/crgeee/gh-runner-status/commit/c320df489fcb47facc2797ccd73ee189fafe9b44))
+* show which job each runner is executing ([#18](https://github.com/crgeee/gh-runner-status/issues/18)) ([a97a5b4](https://github.com/crgeee/gh-runner-status/commit/a97a5b4e94ef1bd3305541c7c4150e7f4a7c3e39))
+
 ## [0.3.7](https://github.com/crgeee/gh-runner-status/compare/v0.3.6...v0.3.7) (2026-04-26)
 
 
