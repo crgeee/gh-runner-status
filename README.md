@@ -95,10 +95,12 @@ Run `gh runner-status` with no args (in a terminal) and you land on a live dashb
 | `r` | Refresh now (instead of waiting for the timer) |
 | `c` | Command mode — type any command, Enter to run |
 | `a` | Quick path to `add` (pre-fills the prompt with `add `) |
+| `d` | Delete a runner: type its name, then type it again to confirm |
+| `u` | Look up when each runner was last used |
 | `h`, `?` | Show help |
 | `q`, `Ctrl-D` | Quit |
 
-The dashboard caches data between refreshes — sub-screens (help, command output) redraw instantly without re-hitting the API. Default refresh interval is 30s; `gh runner-status watch 5` opens the same dashboard with a 5-second interval.
+CPU, memory, uptime and the current job update every 2 seconds (`GH_RUNNER_STATUS_TICK` changes that), all from a single `ps` snapshot. GitHub is polled in the background every 30s, so the screen never waits on the network; `gh runner-status watch 60` changes that interval.
 
 ## Per-runner metrics
 
@@ -111,6 +113,18 @@ The main `list` table includes **CPU, MEM, UPTIME, and VERSION** automatically f
 ```
 
 The **JOB** column shows what each busy runner is executing and for how long, e.g. `coverage (api) 12m`. Runners on this machine are read from their own process and log; runners elsewhere are looked up through the GitHub API, and only when one is busy.
+
+**LAST USED** comes from local job logs for runners on this machine. GitHub doesn't report it, so for other machines the tool remembers each time it sees a runner busy, and `gh runner-status last-used` backfills from the last 100 workflow runs per repo (up to about 100 API calls each). `-` means unknown.
+
+**HOST** is this machine's name for runners installed here. GitHub doesn't report it for the others; name them in `~/.config/gh-runner-status/hosts`, one `PATTERN HOST` per line:
+
+```
+build-mac-*  mac-mini
+```
+
+## Removing a runner
+
+`gh runner-status remove NAME` (or `d` in the dashboard) unregisters a runner after you confirm. It refuses while the runner is busy. If the runner is installed on this machine its service is uninstalled too; its folder is kept. Scripts must pass `--yes`.
 
 ## Reboot resilience
 

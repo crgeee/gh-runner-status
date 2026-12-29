@@ -16,7 +16,7 @@
 # default — no mapfile/readarray usage).
 
 _gh_runner_status_subcommands() {
-  echo "list status local start stop restart logs watch notify add remove stats setup info doctor update theme --help --version --json --config --threshold"
+  echo "list status local start stop restart logs watch notify add remove last-used stats setup info doctor update theme --help --version --json --config --threshold"
 }
 
 _gh_runner_status_runner_names() {
@@ -49,7 +49,7 @@ _gh_runner_status_complete() {
   local subcmd="" i
   for (( i = 1; i < COMP_CWORD; i++ )); do
     case "${COMP_WORDS[i]}" in
-      list|status|local|start|stop|restart|logs|watch|notify|add|remove|stats|setup|info|doctor|update|theme)
+      list|status|local|start|stop|restart|logs|watch|notify|add|remove|last-used|stats|setup|info|doctor|update|theme)
         subcmd="${COMP_WORDS[i]}"
         break
         ;;
