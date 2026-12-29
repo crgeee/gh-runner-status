@@ -110,6 +110,8 @@ The main `list` table includes **CPU, MEM, UPTIME, and VERSION** automatically f
 ✗ acme-corp/web  runner-1  offline no   -      -      -     2.333.1*  linux,x64
 ```
 
+The **JOB** column shows what each busy runner is executing and for how long, e.g. `coverage (api) 12m`. Runners on this machine are read from their own process and log; runners elsewhere are looked up through the GitHub API, and only when one is busy.
+
 ## Reboot resilience
 
 `doctor` doesn't just check that runners are online — it checks the host is configured to *stay* online after a reboot:

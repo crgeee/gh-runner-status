@@ -383,7 +383,12 @@ enrich_with_local_metrics() {
         <<<"$line"
       continue
     fi
+    local job_info job_secs="" job_name=""
+    job_info=$(local_runner_job "$(local_runner_install_dir "$match")" "$pid")
+    [[ -n "$job_info" ]] && IFS='|' read -r job_secs job_name <<<"$job_info"
+    # A live worker outranks the API's `busy`, which lags by a few seconds.
     jq -c --arg cpu "${cpu:-}" --arg rss "${rss:-}" --arg jobs "${jobs:-0}" \
+          --arg job "$job_name" --arg job_secs "$job_secs" \
           --arg etime "${etime:-}" --arg ver "${version:-}" --arg vs "$v_status" \
       '. + {cpu_pct: ($cpu | tonumber? // null),
             rss_kb: ($rss | tonumber? // null),
@@ -391,9 +396,49 @@ enrich_with_local_metrics() {
             etime: ($etime | select(. != "")),
             runner_version: ($ver | select(. != "")),
             version_status: $vs,
-            local: true}' \
+            local: true}
+       + (if $job != "" then
+            {busy: true, job: $job, job_seconds: ($job_secs | tonumber? // null)}
+          else {} end)' \
       <<<"$line"
   done
+}
+
+# Name the job on busy runners that local inspection couldn't cover
+# (i.e. runners on other machines). Makes no API calls unless there is
+# at least one such runner; any API failure leaves the job blank.
+enrich_with_remote_jobs() {
+  local rows repos repo ids id jobs_file
+  rows=$(cat)
+  [[ -z "$rows" ]] && return 0
+  repos=$(jq -rs '[.[] | select(.busy == true and (.job // "") == "") | .repo]
+                  | unique | .[]' <<<"$rows")
+  if [[ -z "$repos" ]]; then
+    printf '%s\n' "$rows"
+    return 0
+  fi
+  jobs_file=$(mktemp)
+  while IFS= read -r repo; do
+    ids=$(gh api "repos/${repo}/actions/runs?status=in_progress&per_page=20" 2>/dev/null \
+      | jq -r '.workflow_runs[]?.id' 2>/dev/null || true)
+    [[ -z "$ids" ]] && continue
+    while IFS= read -r id; do
+      { gh api "repos/${repo}/actions/runs/${id}/jobs?per_page=100" </dev/null 2>/dev/null || true; } \
+        | jq -c --arg repo "$repo" '.jobs[]?
+            | select(.status == "in_progress" and .runner_name != null)
+            | {repo: $repo, runner: .runner_name, job: .name,
+               job_seconds: ((now - (.started_at | fromdateiso8601)) | floor
+                             | if . < 0 then 0 else . end)}' \
+          2>/dev/null >>"$jobs_file" || true
+    done <<<"$ids"
+  done <<<"$repos"
+  jq -c --slurpfile jobs "$jobs_file" '
+    . as $r
+    | if .busy == true and (.job // "") == "" then
+        (first($jobs[] | select(.repo == $r.repo and .runner == $r.name)) // null) as $j
+        | if $j then . + {job: $j.job, job_seconds: $j.job_seconds} else . end
+      else . end' <<<"$rows"
+  rm -f "$jobs_file"
 }
 
 collect_remote_runners() {
@@ -415,7 +460,7 @@ collect_remote_runners() {
     [[ -s "$f" ]] || continue
     cat "$f"
     echo
-  done | enrich_with_local_metrics
+  done | enrich_with_local_metrics | enrich_with_remote_jobs
 }
 
 render_table() {
@@ -440,7 +485,19 @@ render_table() {
   # Single jq pass projects each row into TAB-delimited columns; awk
   # handles width measurement, color, and MEM/UPTIME formatting in
   # one stream. Avoids per-row jq spawns.
-  jq -rs '.[] |
+  # Job names come from workflow files, so strip control characters
+  # before they reach the terminal.
+  jq -rs 'def job_label:
+      if (.job // "") == "" then "-"
+      else (.job | gsub("[[:cntrl:]]"; "")
+            | if length > 40 then .[0:37] + "..." else . end)
+        + (if .job_seconds == null then ""
+           elif .job_seconds >= 3600 then
+             " \(.job_seconds / 3600 | floor)h \(.job_seconds % 3600 / 60 | floor)m"
+           elif .job_seconds >= 60 then " \(.job_seconds / 60 | floor)m"
+           else " \(.job_seconds)s" end)
+      end;
+    .[] |
     [
       (.repo // "?"),
       (.name // .error // "?"),
@@ -451,7 +508,8 @@ render_table() {
       (.rss_kb // ""),
       (.runner_version // ""),
       (.version_status // ""),
-      (if .labels then (.labels | join(",")) else "-" end)
+      (if .labels then (.labels | join(",")) else "-" end),
+      job_label
     ] | @tsv' <<<"$rows" \
   | awk -F'\t' \
         -v color="$color_enabled" \
@@ -460,7 +518,7 @@ render_table() {
         -v c_err="${THEME_ERR:-}" \
         -v c_warn="${THEME_WARN:-}" \
         -v c_reset="${THEME_RESET:-}" '
-    BEGIN { wr=4; wn=4; ws=6; wb=4; wu=6; wc=3; wm=3; wv=7 }
+    BEGIN { wr=4; wn=4; ws=6; wb=4; wj=3; wu=6; wc=3; wm=3; wv=7 }
     function fmt_kb(kb) {
       if (kb == "" || kb == 0) return "-"
       if (kb >= 1048576) return sprintf("%.1fG", kb/1048576)
@@ -493,16 +551,17 @@ render_table() {
       if (status == "error")   return "⚠"
       return "•"
     }
-    NF < 10 { next }
+    NF < 11 { next }
     {
       $5 = fmt_etime($5)
       $7 = fmt_kb($7)
       $8 = fmt_version($8, $9)
-      lines[NR] = $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 "\t" $10
+      lines[NR] = $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 "\t" $10 "\t" $11
       if (length($1) > wr) wr = length($1)
       if (length($2) > wn) wn = length($2)
       if (length($3) > ws) ws = length($3)
       if (length($4) > wb) wb = length($4)
+      if (length($11) > wj) wj = length($11)
       if (length($5) > wu) wu = length($5)
       if (length($6) > wc) wc = length($6)
       if (length($7) > wm) wm = length($7)
@@ -510,10 +569,10 @@ render_table() {
     }
     END {
       hdr_icon = icons ? "  " : ""
-      printf "%s%-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
-        hdr_icon, wr, "REPO", wn, "NAME", ws, "STATUS", wb, "BUSY", \
+      printf "%s%-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
+        hdr_icon, wr, "REPO", wn, "NAME", ws, "STATUS", wb, "BUSY", wj, "JOB", \
         wu, "UPTIME", wc, "CPU", wm, "MEM", wv, "VERSION", "LABELS"
-      total = (icons ? 4 : 0) + wr + wn + ws + wb + wu + wc + wm + wv + 26
+      total = (icons ? 4 : 0) + wr + wn + ws + wb + wj + wu + wc + wm + wv + 28
       for (i = 0; i < total; i++) printf "-"
       printf "\n"
       for (i = 1; i <= NR; i++) {
@@ -527,9 +586,9 @@ render_table() {
         }
         ic = icon_for(f[3])
         if (icons) printf "%s%s ", c, ic
-        printf "%s%-*s%s  %-*s  %s%-*s%s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
+        printf "%s%-*s%s  %-*s  %s%-*s%s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
           (icons ? r : ""), wr, f[1], "", wn, f[2], c, ws, f[3], r, \
-          wb, f[4], wu, f[5], wc, f[6], wm, f[7], wv, f[8], f[9]
+          wb, f[4], wj, f[10], wu, f[5], wc, f[6], wm, f[7], wv, f[8], f[9]
       }
     }'
 }
@@ -811,6 +870,40 @@ local_runner_metrics_for_pid() {
       else printf "%s|%.1f|%d|%d", etime, cpu, rss, jobs
     }
   '
+}
+
+# Print "seconds|job name" for the job a local runner is executing, or
+# nothing when idle. The live Runner.Worker process is the proof that a
+# job is running (a killed runner never logs completion); the listener
+# log supplies the name.
+local_runner_job() {
+  local dir="$1" pid="$2"
+  [[ -z "$dir" || -z "$pid" ]] && return 0
+  local pid_list seconds
+  pid_list=$(_pids_under "$pid" | awk 'NF' | paste -sd, -)
+  [[ -z "$pid_list" ]] && return 0
+  seconds=$({ ps -o etime=,command= -p "$pid_list" 2>/dev/null || true; } | awk '
+    !found && /(^|[\/ ])Runner\.Worker( spawnclient|$)/ {
+      found = 1
+      days = 0; t = $1
+      if (split(t, a, "-") == 2) { days = a[1]; t = a[2] }
+      n = split(t, b, ":"); secs = 0
+      for (i = 1; i <= n; i++) secs = secs * 60 + b[i]
+      print days * 86400 + secs
+    }')
+  [[ -z "$seconds" ]] && return 0
+
+  # Log names embed a UTC timestamp, so a name sort is chronological.
+  # Trailing slash: _diag may be a symlink to another volume.
+  local log name=""
+  log=$(find "$dir/_diag/" -maxdepth 1 -name 'Runner_*.log' 2>/dev/null | sort | tail -1 || true)
+  if [[ -n "$log" ]]; then
+    name=$(awk '
+      /WRITE LINE: .*: Running job: /    { sub(/.*: Running job: /, ""); job = $0 }
+      /WRITE LINE: .* completed with result: / { job = "" }
+      END { sub(/\r$/, "", job); print job }' "$log" 2>/dev/null || true)
+  fi
+  printf '%s|%s\n' "$seconds" "${name:-(unknown job)}"
 }
 
 # Format kilobyte count as "45M" or "1.2G" for compact display.
