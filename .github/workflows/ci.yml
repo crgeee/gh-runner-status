@@ -23,7 +23,7 @@ jobs:
     name: Lint (shellcheck)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: shellcheck
         run: shellcheck gh-runner-status
 
@@ -31,7 +31,7 @@ jobs:
     name: Bash 3.2 portability lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Catch bash-4+ patterns that break on macOS default bash
         run: |
           set -e
@@ -98,7 +98,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install bats (Linux)
         if: runner.os == 'Linux'
@@ -136,7 +136,7 @@ jobs:
     # required-checks list does NOT include this job.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install build deps
         run: |
@@ -168,7 +168,7 @@ jobs:
             "$(command -v bats)" tests/
 
       - name: Upload coverage HTML as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-report
           path: coverage/
@@ -176,7 +176,7 @@ jobs:
 
       - name: Upload to Codecov
         if: ${{ !cancelled() }}
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4
         with:
           files: coverage/bats/cobertura.xml
           fail_ci_if_error: false

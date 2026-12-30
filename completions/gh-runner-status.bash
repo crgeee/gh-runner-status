@@ -38,7 +38,7 @@ _gh_runner_status_runner_names() {
         | sed 's|\.service$||' \
         | awk -F'.' 'NF{print $NF}'
       ;;
-  esac | sort -u
+  esac | grep -E '^[A-Za-z0-9_-]+$' | sort -u  # compgen -W expands $(...)
 }
 
 _gh_runner_status_complete() {
@@ -76,7 +76,9 @@ _gh_runner_status_complete() {
       local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh-runner-status/repos"
       if [[ -f "$cfg" ]]; then
         local repos
-        repos=$(sed 's/#.*//' "$cfg" | awk 'NF > 0 { print $1 }')
+        # compgen -W expands $(...), so let only plain repo names through.
+        repos=$(sed 's/#.*//' "$cfg" | awk 'NF > 0 { print $1 }' \
+          | grep -E '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
         # shellcheck disable=SC2207
         COMPREPLY=( $(compgen -W "$repos" -- "$cur") )
       fi

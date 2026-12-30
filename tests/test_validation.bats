@@ -3,7 +3,10 @@
 # Source-loaded so we can call validate_* directly without hitting `gh`.
 
 setup() {
+  # Put bats' EXIT trap back after sourcing, or failures go unreported.
+  local bats_exit_trap; bats_exit_trap=$(trap -p EXIT)
   GH_RUNNER_STATUS_NO_MAIN=1 . "${BATS_TEST_DIRNAME}/../gh-runner-status"
+  eval "$bats_exit_trap"
   SCRIPT="${BATS_TEST_DIRNAME}/../gh-runner-status"
 }
 
@@ -89,4 +92,39 @@ setup() {
   run "$SCRIPT" --config
   [ "$status" -eq 2 ]
   [[ "$output" == *"requires a value"* ]]
+}
+
+@test "validate_repo rejects dot segments" {
+  for r in ../.. ./x x/.. ../x x/.; do
+    run validate_repo "$r"
+    [ "$status" -eq 1 ]
+  done
+  run validate_repo "my.org/.github"
+  [ "$status" -eq 0 ]
+}
+
+@test "runner names, labels and errors cannot carry terminal escapes" {
+  gh() { printf '%s' '{"runners":[{"name":"a\u001b[2Jb","status":"online","busy":false,"os":"x","labels":[{"name":"l\u0007"}]}]}'; }
+  [ "$(fetch_runners a/b | jq -r '.name + " " + .labels[0]')" = "a[2Jb l" ]
+  gh() { printf 'bad\033]0;x\007'; return 1; }
+  [ "$(fetch_runners a/b | jq -r .error)" = "bad ]0;x " ]
+}
+
+@test "telegram_send rejects values that could alter the curl config" {
+  curl() { touch "$BATS_TEST_TMPDIR/sent"; echo 200; }
+  TELEGRAM_BOT_TOKEN=$'1:a"\nurl = "http://evil' TELEGRAM_CHAT_ID=1 run telegram_send hi
+  [ "$status" -eq 1 ]
+  [ ! -e "$BATS_TEST_TMPDIR/sent" ]
+  TELEGRAM_BOT_TOKEN=1:aB_-c TELEGRAM_CHAT_ID=-100 run telegram_send hi
+  [ "$status" -eq 0 ]
+}
+
+@test "completion never runs commands found in the repos file" {
+  mkdir -p "$BATS_TEST_TMPDIR/c/gh-runner-status"
+  printf 'a/b\n$(touch${IFS}%s/pwned)\n' "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/c/gh-runner-status/repos"
+  XDG_CONFIG_HOME="$BATS_TEST_TMPDIR/c" run bash -c '. "$1"
+    COMP_WORDS=(gh-runner-status list ""); COMP_CWORD=2
+    _gh_runner_status_complete; echo "${COMPREPLY[*]}"' _ "${BATS_TEST_DIRNAME}/../completions/gh-runner-status.bash"
+  [ "$output" = "a/b" ]
+  [ ! -e "$BATS_TEST_TMPDIR/pwned" ]
 }

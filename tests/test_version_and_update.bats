@@ -3,7 +3,10 @@
 # update/info/doctor argument handling.
 
 setup() {
+  # Put bats' EXIT trap back after sourcing, or failures go unreported.
+  local bats_exit_trap; bats_exit_trap=$(trap -p EXIT)
   GH_RUNNER_STATUS_NO_MAIN=1 . "${BATS_TEST_DIRNAME}/../gh-runner-status"
+  eval "$bats_exit_trap"
   TMPDIR_TEST=$(mktemp -d)
   SCRIPT="${BATS_TEST_DIRNAME}/../gh-runner-status"
 }
@@ -125,7 +128,7 @@ teardown() {
   local_runner_install_dir() { echo "$TMPDIR_TEST"; }
   local_runner_version() { echo 1.0.0; }
   latest_runner_version() { echo 2.0.0; }
-  curl() { :; }; tar() { :; }
+  download_runner() { :; }; tar() { :; }
   local_runner_pid() { cat "$TMPDIR_TEST/pid" 2>/dev/null || true; }
   local_runner_action() {
     echo "$1" >>"$TMPDIR_TEST/calls"
@@ -136,12 +139,12 @@ teardown() {
   [[ "$output" == *"stays stopped"* ]]
   [ ! -e "$TMPDIR_TEST/calls" ]
 
-  curl() { return 1; }
+  download_runner() { return 1; }
   run dispatch_subcommand update r1
   [ "$status" -ne 0 ]
   [ ! -e "$TMPDIR_TEST/calls" ]
 
-  curl() { :; }
+  download_runner() { :; }
   echo 42 >"$TMPDIR_TEST/pid"
   run dispatch_subcommand update r1
   [ "$status" -eq 0 ]
@@ -155,4 +158,19 @@ teardown() {
   local_runner_install_dir() { echo "$TMPDIR_TEST"; }
   run local_runner_version "actions.runner.x.y"
   [ "$output" = "2.339.1" ]
+}
+
+@test "download_runner: keeps only a file matching GitHub's checksum" {
+  out="$TMPDIR_TEST/r.tgz"
+  # sha256 of "good"
+  sum=770e607624d689265ca6c44884d0807d9b054d23c473c106c72be9de08b7376c
+  gh() { echo "{\"assets\":[{\"name\":\"r.tgz\",\"digest\":$DIGEST}]}"; }
+  curl() { printf '%s' "$BODY" >"$out"; }
+  DIGEST="\"sha256:$sum\"" BODY=good
+  run download_runner 1.2.3 r.tgz "$out"; [ "$status" -eq 0 ]; [ -f "$out" ]
+  BODY=evil
+  run download_runner 1.2.3 r.tgz "$out"; [ "$status" -eq 1 ]; [ ! -e "$out" ]
+  [[ "$output" == *"checksum mismatch"* ]]
+  DIGEST=null BODY=good
+  run download_runner 1.2.3 r.tgz "$out"; [ "$status" -eq 1 ]; [ ! -e "$out" ]
 }
