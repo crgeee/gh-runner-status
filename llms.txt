@@ -1,0 +1,15 @@
+# gh-runner-status
+
+> A `gh` CLI extension, in bash, that shows and controls self-hosted GitHub Actions runners across repos and machines. Install: `gh extension install crgeee/gh-runner-status`. For scripts use `gh runner-status list --json`; the bare command opens an interactive dashboard.
+
+## Docs
+
+- [Agent guide](https://raw.githubusercontent.com/crgeee/gh-runner-status/master/AGENTS.md): commands, which ones are safe, JSON fields, exit codes, recipes, rules for changing the code
+- [README](https://raw.githubusercontent.com/crgeee/gh-runner-status/master/README.md): install, common tasks, dashboard keys, fixes for common problems
+- [Guide](https://raw.githubusercontent.com/crgeee/gh-runner-status/master/docs/guide.md): columns, runner setup, updates, alerts, settings files, environment variables
+
+## Optional
+
+- [Contributing](https://raw.githubusercontent.com/crgeee/gh-runner-status/master/CONTRIBUTING.md): development setup and releases
+- [Security](https://raw.githubusercontent.com/crgeee/gh-runner-status/master/SECURITY.md): threat model and how to report a vulnerability
+- [Changelog](https://raw.githubusercontent.com/crgeee/gh-runner-status/master/CHANGELOG.md): release history

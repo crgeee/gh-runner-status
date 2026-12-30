@@ -174,3 +174,12 @@ teardown() {
   DIGEST=null BODY=good
   run download_runner 1.2.3 r.tgz "$out"; [ "$status" -eq 1 ]; [ ! -e "$out" ]
 }
+
+@test "local --json: valid when some runners are stopped" {
+  list_local_runners() { printf 'actions.runner.a-b.up\nactions.runner.a-b.down\n'; }
+  local_runner_pid() { if [[ "$1" == *.up ]]; then echo 42; fi; }
+  local_runner_metrics_for_pid() { if [ -n "$1" ]; then echo '01:00|2.5|100|1'; else echo '|||'; fi; }
+  JSON_OUTPUT=1 run dispatch_subcommand local
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[] | [.running, .pid, .cpu_pct]]' <<<"$output")" = '[[true,"42",2.5],[false,null,null]]' ]
+}
