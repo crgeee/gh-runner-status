@@ -263,7 +263,7 @@ cmd_update() {
     echo "error: could not determine latest runner version (network?)" >&2
     return 1
   fi
-  if [[ "$current" == "$latest" ]]; then
+  if [[ "$(runner_version_status "$current")" == "ok" ]]; then
     echo "$label is already at $current (latest)."
     return 0
   fi

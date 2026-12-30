@@ -24,7 +24,7 @@ fetch_runners() {
     'def clean: if type == "string" then gsub("[[:cntrl:]]"; "") else . end;
      if .runners then .runners[] | {repo: $repo, name: (.name | clean), status: (.status | clean), busy,
        os: (.os | clean),
-       labels: [.labels[].name | clean]}
+       labels: [.labels[].name | clean], runner_version: (.version | clean)}
      else {repo: $repo, error: "unexpected API response"} end' \
     <<<"$response"
 }
@@ -58,13 +58,19 @@ enrich_with_local_meta() {
     fi
     meta+="${label}"$'\t'"${dir}"$'\t'"${version}"$'\t'"$(runner_version_status "$version")"$'\t'"${used}"$'\n'
   done < <(list_local_runners 2>/dev/null || true)
-  jq -c --arg meta "$meta" '
+  # What is installed here beats the version GitHub saw last.
+  jq -c --arg meta "$meta" --arg latest "$(latest_runner_version)" '
+    def nums: split(".") | map(tonumber? // 0);
     ($meta | split("\n") | map(select(. != "") | split("\t")
-      | {key: .[0], value: {local: true, install_dir: .[1],
-          runner_version: (if .[2] == "" then null else .[2] end),
-          version_status: .[3], last_used: (.[4] | tonumber? // null)}})
+      | {key: .[0], value: ({local: true, install_dir: .[1],
+          last_used: (.[4] | tonumber? // null)}
+          + (if .[2] == "" then {} else {runner_version: .[2], version_status: .[3]} end))})
       | from_entries) as $m
-    | . + ($m["actions.runner.\(.repo // "" | gsub("/"; "-")).\(.name // "")"] // {})
+    | (if .error then . else .version_status =
+         (if (.runner_version // "") == "" or $latest == "" then "unknown"
+          elif (.runner_version | nums) < ($latest | nums) then "outdated"
+          else "ok" end) end)
+      + ($m["actions.runner.\(.repo // "" | gsub("/"; "-")).\(.name // "")"] // {})
   ' <<<"$rows"
 }
 

@@ -23,6 +23,7 @@ host_load_avg() { echo "4.12 3.80 3.55"; }
 local_runner_action() { :; }
 local_runner_pid() { echo 1; }
 local_runner_logs() { echo "Listening for Jobs"; }
+cmd_update() { echo "Updated to 2.340.0 (demo; nothing was changed)"; }
 remove_runner() {
   echo "This unregisters $2 (offline) from $1."
   echo "It isn't installed on this machine, so any service on its own host stays there."
@@ -37,17 +38,18 @@ collect_base_rows() {
     def r($repo; $name; $host; $status; $labels; $more):
       {repo: "acme-corp/\($repo)", name: $name, host: $host, status: $status,
        busy: false, labels: $labels} + $more;
+    def cur: {runner_version: "2.340.0", version_status: "ok"};
     def here($n; $ago): {local: true, install_dir: "/opt/runners/\($n)",
-      runner_version: "2.340.0", version_status: "current", last_used: ($now - $ago)};
+      runner_version: "2.340.0", version_status: "ok", last_used: ($now - $ago)};
     r("api"; "studio-1"; "studio"; "online"; ["macOS","ARM64","heavy"]; here(1; 0)),
     r("api"; "studio-2"; "studio"; "online"; ["macOS","ARM64","heavy"]; here(2; 0)),
     r("web"; "studio-3"; "studio"; "online"; ["macOS","ARM64"]; here(3; 840)
       + {runner_version: "2.338.0", version_status: "outdated"}),
     r("web"; "build-linux-1"; "rack-01"; "online"; ["Linux","X64","docker"];
-      {busy: true, job: "integration (postgres)", job_seconds: 412}),
-    r("api"; "build-linux-2"; "rack-01"; "online"; ["Linux","X64","docker"]; {last_used: ($now - 11000)}),
-    r("data"; "gpu-1"; "rack-02"; "online"; ["Linux","X64","gpu"]; {last_used: ($now - 95000)}),
-    r("data"; "old-mini"; "mini"; "offline"; ["macOS","ARM64"]; {last_used: ($now - 1900000)})'
+      cur + {busy: true, job: "integration (postgres)", job_seconds: 412}),
+    r("api"; "build-linux-2"; "rack-01"; "online"; ["Linux","X64","docker"]; cur + {last_used: ($now - 11000)}),
+    r("data"; "gpu-1"; "rack-02"; "online"; ["Linux","X64","gpu"]; cur + {last_used: ($now - 95000)}),
+    r("data"; "old-mini"; "mini"; "offline"; ["macOS","ARM64"]; {last_used: ($now - 1900000), runner_version: "2.335.1", version_status: "outdated"})'
 }
 
 DEMO_TICK=0

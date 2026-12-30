@@ -169,7 +169,7 @@ fake_gh() {
 # Three rows as _dashboard_digest emits them.
 fake_fleet() {
   DASHBOARD_CACHE_STATUS=ok
-  DASHBOARD_KEYS=$'a/b\tr1\t1\t1\there\na/b\tr2\t1\t0\there\na/b\tr3\t0\t0\track'
+  DASHBOARD_KEYS=$'a/b\tr1\t1\t1\there\toutdated\t1.0.0\na/b\tr2\t1\t0\there\tok\t2.0.0\na/b\tr3\t0\t0\track\toutdated\t1.0.0'
   SEL_KEY=""; SEL_INDEX=0
   _dashboard_select 0
 }
@@ -226,10 +226,10 @@ fake_fleet() {
 
 @test "digest: counts, waiting runs and trend" {
   host_load_avg() { echo "1.5 1 1"; }
-  out=$(_dashboard_digest 3 "0 50" 6 0 <<<'{"repo":"a/b","name":"r1","status":"offline","cpu_pct":100}')
+  out=$(_dashboard_digest 3 "0 50" 6 0 <<<'{"repo":"a/b","name":"r1","status":"offline","cpu_pct":100,"version_status":"outdated","runner_version":"1.0.0"}')
   [ "$(sed -n 1p <<<"$out")" = "100" ]
-  [[ "$(sed -n 2p <<<"$out")" == *"0 busy • 0 idle • 1 offline • 6 runs waiting, no runners online"*"▁▄█"* ]]
-  [ "$(sed -n 3p <<<"$out")" = $'a/b\tr1\t0\t0\t-' ]
+  [[ "$(sed -n 2p <<<"$out")" == *"0 busy • 0 idle • 1 offline • 6 runs waiting, no runners online • 1 out of date"*"▁▄█"* ]]
+  [ "$(sed -n 3p <<<"$out")" = $'a/b\tr1\t0\t0\t-\toutdated\t1.0.0' ]
 }
 
 @test "fetch: GitHub being unreachable keeps the last good rows" {
@@ -310,4 +310,35 @@ fake_fleet() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"wasn't installed with gh"* ]]
   [ ! -e "$CALLS" ]
+}
+
+@test "act: update asks first, and only for an out-of-date local runner" {
+  fake_fleet
+  dispatch_subcommand() { echo "$*" >>"$CALLS"; }
+  _pause_for_keypress() { :; }
+  _dashboard_fetch_start() { :; }
+  out=$(_dashboard_act update 0 <<<"n"); [[ "$out" == *"r1 from 1.0.0? It is running a job"* ]]
+  [ ! -e "$CALLS" ]
+  _dashboard_act update 0 <<<"y" >/dev/null
+  [ "$(cat "$CALLS")" = "update actions.runner.a-b.r1" ]
+  _dashboard_select 1; _dashboard_act update 0
+  [[ "$DASHBOARD_NOTICE" == "r2 has no newer version"* ]]
+  _dashboard_select 1; _dashboard_act update 0
+  [ "$DASHBOARD_NOTICE" = "r3 is on rack; update it from there" ]
+  [ "$(wc -l <"$CALLS")" -eq 1 ]
+}
+
+@test "versions: other machines come from GitHub, this one from disk" {
+  latest_runner_version() { echo 2.10.0; }
+  list_local_runners() { echo actions.runner.a-b.here; }
+  local_runner_install_dir() { :; }
+  local_runner_version() { echo 2.10.0; }
+  out=$(enrich_with_local_meta <<'ROWS' | jq -r '"\(.name) \(.runner_version) \(.version_status)"'
+{"repo":"a/b","name":"here","runner_version":"2.9.0"}
+{"repo":"a/b","name":"old","runner_version":"2.9.0"}
+{"repo":"a/b","name":"newer","runner_version":"2.11.0"}
+{"repo":"a/b","name":"none","runner_version":null}
+ROWS
+)
+  [ "$out" = $'here 2.10.0 ok\nold 2.9.0 outdated\nnewer 2.11.0 ok\nnone null unknown' ]
 }
