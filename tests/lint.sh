@@ -32,7 +32,7 @@ no_leaks() {
   [[ -z "$hits" ]] || { echo "$hits"; return 1; }
 }
 
-check "shell scripts" shellcheck gh-runner-status completions/*.bash docs/*.sh tests/*.sh
+check "shell scripts" shellcheck -x -a gh-runner-status completions/*.bash docs/*.sh tests/*.sh
 # SC1090/1091: sourced path is dynamic. SC2016: literal $ in fixtures.
 # SC2034/2329: variables and stubs are used by the sourced script.
 check "tests" shellcheck -s bash -e SC1090,SC1091,SC2016,SC2034,SC2329 tests/*.bats
