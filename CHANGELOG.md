@@ -12,6 +12,19 @@ file automatically. The "Unreleased" section is what release-please
 will roll into the next tagged release.
 -->
 
+## [0.3.9](https://github.com/crgeee/gh-runner-status/compare/v0.3.8...v0.3.9) (2026-12-30)
+
+
+### Features
+
+* say when a new version is out and update with one key ([#22](https://github.com/crgeee/gh-runner-status/issues/22)) ([7a2e8f5](https://github.com/crgeee/gh-runner-status/commit/7a2e8f5eeb12f0f1bcba9e85fb54fac7c75b988a))
+
+
+### Bug Fixes
+
+* leave a stopped runner stopped after updating it ([7a2e8f5](https://github.com/crgeee/gh-runner-status/commit/7a2e8f5eeb12f0f1bcba9e85fb54fac7c75b988a))
+* read file times correctly on Linux ([7a2e8f5](https://github.com/crgeee/gh-runner-status/commit/7a2e8f5eeb12f0f1bcba9e85fb54fac7c75b988a))
+
 ## [0.3.8](https://github.com/crgeee/gh-runner-status/compare/v0.3.7...v0.3.8) (2026-12-29)
 
 
