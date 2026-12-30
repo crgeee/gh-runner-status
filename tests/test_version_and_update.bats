@@ -119,3 +119,31 @@ teardown() {
   [[ "$output" != *"unknown flag"* ]]
   [[ "$output" != *"at most one"* ]]
 }
+
+@test "update: a stopped runner stays stopped, a running one is restarted" {
+  _resolve_runner_label() { echo actions.runner.a-b.r1; }
+  local_runner_install_dir() { echo "$TMPDIR_TEST"; }
+  local_runner_version() { echo 1.0.0; }
+  latest_runner_version() { echo 2.0.0; }
+  curl() { :; }; tar() { :; }
+  local_runner_pid() { cat "$TMPDIR_TEST/pid" 2>/dev/null || true; }
+  local_runner_action() {
+    echo "$1" >>"$TMPDIR_TEST/calls"
+    if [ "$1" = stop ]; then rm -f "$TMPDIR_TEST/pid"; fi
+  }
+  run dispatch_subcommand update r1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"stays stopped"* ]]
+  [ ! -e "$TMPDIR_TEST/calls" ]
+
+  curl() { return 1; }
+  run dispatch_subcommand update r1
+  [ "$status" -ne 0 ]
+  [ ! -e "$TMPDIR_TEST/calls" ]
+
+  curl() { :; }
+  echo 42 >"$TMPDIR_TEST/pid"
+  run dispatch_subcommand update r1
+  [ "$status" -eq 0 ]
+  [ "$(paste -sd, "$TMPDIR_TEST/calls")" = "stop,start" ]
+}

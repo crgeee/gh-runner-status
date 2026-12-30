@@ -49,7 +49,7 @@ dlog() {
   # generation (debug.log → debug.log.1).
   if [[ -f "$DEBUG_LOG_PATH" ]]; then
     local sz
-    sz=$(stat -f %z "$DEBUG_LOG_PATH" 2>/dev/null || stat -c %s "$DEBUG_LOG_PATH" 2>/dev/null || echo 0)
+    sz=$(stat -c %s "$DEBUG_LOG_PATH" 2>/dev/null || stat -f %z "$DEBUG_LOG_PATH" 2>/dev/null || echo 0)
     if (( sz > DEBUG_LOG_MAX_BYTES )); then
       mv -f "$DEBUG_LOG_PATH" "${DEBUG_LOG_PATH}.1" 2>/dev/null || true
     fi
@@ -369,8 +369,9 @@ fetch_runners() {
 # processes per runner or waiting on the network.
 
 # Epoch mtime of a file (BSD stat, then GNU stat).
+# GNU form first: on Linux `stat -f` means something else and prints junk.
 _mtime() {
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || true
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || true
 }
 
 # Slow half, local: tag rows for runners installed on this machine.
@@ -1011,9 +1012,9 @@ latest_runner_version() {
   cache=$(_latest_version_cache_path)
   if [[ -f "$cache" ]]; then
     local mtime now age
-    mtime=$(stat -f %m "$cache" 2>/dev/null || stat -c %Y "$cache" 2>/dev/null || echo 0)
+    mtime=$(_mtime "$cache")
     now=$(date +%s)
-    age=$(( now - mtime ))
+    age=$(( now - ${mtime:-0} ))
     if (( age < LATEST_VERSION_TTL_SECONDS )); then
       cat "$cache"
       return 0
@@ -2024,7 +2025,7 @@ EOF
     update)
       # `update [--check] [NAME]` — show or apply a runner version
       # upgrade. Without --check, executes: stop, download, extract,
-      # start. `--check` is non-destructive. With no NAME, prints a
+      # start. A runner that was stopped stays stopped. `--check` is non-destructive. With no NAME, prints a
       # fleet-wide outdated report.
       local check_only=0
       local target=""
@@ -2125,10 +2126,14 @@ EOF
       local url="https://github.com/actions/runner/releases/download/v${latest}/${tarname}"
 
       echo
-      echo "Stopping $label..."
-      if ! local_runner_action stop "$label"; then
-        echo "error: failed to stop $label; aborting upgrade." >&2
-        return 1
+      local was_running=0
+      [[ -n "$(local_runner_pid "$label")" ]] && was_running=1
+      if [[ $was_running -eq 1 ]]; then
+        echo "Stopping $label..."
+        if ! local_runner_action stop "$label"; then
+          echo "error: failed to stop $label; aborting upgrade." >&2
+          return 1
+        fi
       fi
       # Wait briefly for the agent to actually exit (launchctl bootout
       # is asynchronous). 10x 200ms = 2s max, then we abort if the
@@ -2155,8 +2160,10 @@ EOF
         echo "error: download failed" >&2
         rm -rf "$tmpdir"
         # Try to restart so we don't leave the runner stopped.
-        echo "Attempting to restart $label..."
-        local_runner_action start "$label" >&2 || true
+        if [[ $was_running -eq 1 ]]; then
+          echo "Attempting to restart $label..."
+          local_runner_action start "$label" >&2 || true
+        fi
         return 1
       fi
 
@@ -2165,12 +2172,18 @@ EOF
         echo "error: extraction failed; runner may be in inconsistent state." >&2
         rm -rf "$tmpdir"
         # Best-effort restart so the user has a chance of recovering.
-        echo "Attempting to restart $label..."
-        local_runner_action start "$label" >&2 || true
+        if [[ $was_running -eq 1 ]]; then
+          echo "Attempting to restart $label..."
+          local_runner_action start "$label" >&2 || true
+        fi
         return 1
       fi
       rm -rf "$tmpdir"
 
+      if [[ $was_running -eq 0 ]]; then
+        echo "Updated $label to $latest. It was stopped, so it stays stopped."
+        return 0
+      fi
       echo "Starting $label..."
       if ! local_runner_action start "$label"; then
         echo "error: extraction succeeded but failed to start $label." >&2

@@ -202,6 +202,8 @@ Starting ...
 Updated to 2.334.0.
 ```
 
+A runner that was stopped stays stopped after an update.
+
 `doctor` runs a full health check across the fleet — flags stopped runners, missing install dirs, outdated versions:
 
 ```bash
