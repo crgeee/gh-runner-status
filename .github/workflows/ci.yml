@@ -157,6 +157,8 @@ jobs:
           sudo make install >/dev/null
 
       - name: Run bats under kcov
+        env:
+          UNDER_KCOV: "1"
         run: |
           mkdir -p coverage
           kcov \

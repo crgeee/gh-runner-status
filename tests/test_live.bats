@@ -144,6 +144,7 @@ fake_gh() {
 }
 
 @test "remove: local runner has its service uninstalled and folder kept" {
+  [ -z "${UNDER_KCOV:-}" ] || skip "kcov intercepts child shells"
   fake_gh
   d="$BATS_TEST_TMPDIR/runner"; mkdir -p "$d"
   printf '#!/bin/sh\necho "$1" > svc-called\n' >"$d/svc.sh"; chmod +x "$d/svc.sh"
@@ -156,6 +157,7 @@ fake_gh() {
 }
 
 @test "dashboard: survives idle ticks under set -e, and q quits" {
+  [ -z "${UNDER_KCOV:-}" ] || skip "kcov intercepts child shells"
   export GH_RUNNER_STATUS_TICK=1
   run bash -c '{ sleep 3; printf q; } | GH_RUNNER_STATUS_NO_MAIN=1 bash -c "
     . \"$1\"; collect_base_rows() { echo \"{\\\"name\\\":\\\"r1\\\",\\\"status\\\":\\\"online\\\"}\"; }
