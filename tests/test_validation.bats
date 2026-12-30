@@ -104,8 +104,8 @@ setup() {
 }
 
 @test "runner names, labels and errors cannot carry terminal escapes" {
-  gh() { printf '%s' '{"runners":[{"name":"a\u001b[2Jb","status":"online","busy":false,"os":"x","labels":[{"name":"l\u0007"}]}]}'; }
-  [ "$(fetch_runners a/b | jq -r '.name + " " + .labels[0]')" = "a[2Jb l" ]
+  gh() { printf '%s' '{"runners":[{"name":"a\u001b[2Jb","status":"online","busy":false,"os":"x\u001b","labels":[{"name":"l\u0007"}]}]}'; }
+  [ "$(fetch_runners a/b | jq -r '.name + " " + .labels[0] + " " + .os')" = "a[2Jb l x" ]
   gh() { printf 'bad\033]0;x\007'; return 1; }
   [ "$(fetch_runners a/b | jq -r .error)" = "bad ]0;x " ]
 }

@@ -44,7 +44,7 @@ These are intentional design choices. If you spot a regression in any of them, t
 ## CI
 
 Every PR runs:
-- `shellcheck` (lint)
+- `tests/lint.sh`: `shellcheck`, `actionlint`, `zizmor`, and a scan for secrets and machine-specific paths
 - `bats` test suite on Ubuntu + macOS
 - `kcov` coverage (informational)
 

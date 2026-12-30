@@ -24,14 +24,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: shellcheck
-        run: shellcheck gh-runner-status
+        with:
+          persist-credentials: false
+      - name: Install linters
+        run: |
+          curl -fsSL -o actionlint.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tgz" | sha256sum -c -
+          sudo tar -xzf actionlint.tgz -C /usr/local/bin actionlint
+          rm actionlint.tgz
+          pipx install zizmor==1.33.1
+      - name: Lint
+        run: bash tests/lint.sh
 
   bash32-portability:
     name: Bash 3.2 portability lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Catch bash-4+ patterns that break on macOS default bash
         run: |
           set -e
@@ -99,6 +110,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install bats (Linux)
         if: runner.os == 'Linux'
@@ -137,6 +150,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install build deps
         run: |
