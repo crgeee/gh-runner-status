@@ -4,7 +4,10 @@
 # `uptime`/`vm_stat` output.
 
 setup() {
+  # Put bats' EXIT trap back after sourcing, or failures go unreported.
+  local bats_exit_trap; bats_exit_trap=$(trap -p EXIT)
   GH_RUNNER_STATUS_NO_MAIN=1 . "${BATS_TEST_DIRNAME}/../gh-runner-status"
+  eval "$bats_exit_trap"
 }
 
 # ---------------------------------------------------------------------------

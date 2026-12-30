@@ -31,6 +31,9 @@ These are intentional design choices. If you spot a regression in any of them, t
 5. **Telegram message body is sent via `data-urlencode "text@<tempfile>"`.** Arbitrary content (newlines, quotes, backslashes) cannot break the curl config or the wire protocol.
 6. **`set -euo pipefail`** with an `EXIT` trap for tmpdir cleanup. Failures don't mask silently.
 7. **No `eval`, no `bash -c "$user_input"`, no `source` of untrusted files.**
+8. **Runner downloads are checked against the SHA-256 GitHub publishes** (see `download_runner`). No match, or no checksum, means nothing is installed.
+9. **Control characters are stripped** from runner names, labels, job names, API errors and macOS log output, so they can't drive your terminal.
+10. **GitHub Actions used in CI are pinned to commit SHAs.**
 
 ## Out of Scope
 
