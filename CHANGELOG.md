@@ -12,6 +12,13 @@ file automatically. The "Unreleased" section is what release-please
 will roll into the next tagged release.
 -->
 
+## [0.3.10](https://github.com/crgeee/gh-runner-status/compare/v0.3.9...v0.3.10) (2026-12-30)
+
+
+### Bug Fixes
+
+* show the version a runner is really on after an update ([#24](https://github.com/crgeee/gh-runner-status/issues/24)) ([1239ed1](https://github.com/crgeee/gh-runner-status/commit/1239ed1a33fb67ff96cb6cb6f0db704a0de81834))
+
 ## [0.3.9](https://github.com/crgeee/gh-runner-status/compare/v0.3.8...v0.3.9) (2026-12-30)
 
 
