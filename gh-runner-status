@@ -361,7 +361,8 @@ fetch_runners() {
   # characters before they can reach a terminal.
   jq -c --arg repo "$repo" \
     'def clean: if type == "string" then gsub("[[:cntrl:]]"; "") else . end;
-     if .runners then .runners[] | {repo: $repo, name: (.name | clean), status, busy, os,
+     if .runners then .runners[] | {repo: $repo, name: (.name | clean), status: (.status | clean), busy,
+       os: (.os | clean),
        labels: [.labels[].name | clean]}
      else {repo: $repo, error: "unexpected API response"} end' \
     <<<"$response"

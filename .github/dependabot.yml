@@ -4,5 +4,10 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ci
+    groups:  # one PR a month, not one per action
+      actions:
+        patterns: ["*"]

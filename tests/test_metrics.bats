@@ -83,6 +83,7 @@ setup() {
   run host_load_avg
   [ -n "$output" ]
   # three space-separated tokens
+  # shellcheck disable=SC2086 # splitting is the point
   set -- $output
   [ "$#" -eq 3 ]
 }

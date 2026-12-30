@@ -9,14 +9,14 @@ git clone https://github.com/crgeee/gh-runner-status
 cd gh-runner-status
 
 # Install dev tools (one-time)
-brew install bats-core shellcheck    # macOS
+brew install bats-core shellcheck actionlint zizmor    # macOS (last two optional)
 # or: apt-get install bats shellcheck  # Linux
 
 # Run the suite
 bats tests/
 
 # Lint
-shellcheck gh-runner-status
+bash tests/lint.sh
 
 # Smoke test against your own repo
 ./gh-runner-status owner/repo
@@ -51,7 +51,7 @@ New behavior gets a bats test. Hermetic tests preferred — source the script wi
 
 1. Fork + branch (`git checkout -b feat/your-thing`)
 2. Make your change with tests
-3. `shellcheck gh-runner-status && bats tests/` — both must pass
+3. `bash tests/lint.sh && bats tests/` — both must pass
 4. Open PR. CI runs lint + tests on Ubuntu + macOS automatically
 5. After CI green and review, the maintainer merges
 
