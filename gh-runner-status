@@ -1038,6 +1038,25 @@ latest_runner_version() {
   fi
 }
 
+# Print the newest released version of this tool if it is newer than the
+# one running, or nothing. GitHub is asked at most once a day; the answer
+# is kept on disk. Fails if there is no answer.
+newer_tool_version() {
+  local v="" cache="${XDG_CACHE_HOME:-$HOME/.cache}/gh-runner-status/latest_tool_version"
+  if [[ -f "$cache" ]] && (( $(date +%s) - $(_mtime "$cache") < 86400 )); then
+    v=$(cat "$cache")
+  else
+    v=$(gh api repos/crgeee/gh-runner-status/releases/latest --jq .tag_name 2>/dev/null) || return 1
+    v="${v#v}"
+    mkdir -p "${cache%/*}" && printf '%s\n' "$v" >"$cache.$$" && mv -f "$cache.$$" "$cache" || true
+  fi
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  awk -v new="$v" -v cur="$VERSION" 'BEGIN {
+    split(new, a, "."); split(cur, b, ".")
+    for (i = 1; i <= 3; i++) if (a[i] + 0 != b[i] + 0) { if (a[i] + 0 > b[i] + 0) print new; exit }
+  }'
+}
+
 # Return "ok"|"outdated"|"unknown" by comparing installed vs latest.
 runner_version_status() {
   local installed="$1"
@@ -2455,6 +2474,7 @@ Dashboard keys (single keystroke):
   c             Command mode: type any command, then Enter
   a             Add a repo (same as c with `add ` pre-filled)
   t             Switch theme
+  v             Update this tool, when a new version is out
   h, ?          This help
   q             Quit (or Esc twice)
 
@@ -2560,6 +2580,10 @@ render_repl_banner() {
       "$THEME_BANNER_META" "$now" "$THEME_RESET"
   else
     printf 'gh-runner-status v%s • %s • %s\n' "$VERSION" "${short_host:-localhost}" "$now"
+  fi
+  if [[ -n "${DASHBOARD_NEW_VERSION:-}" ]]; then
+    printf '  %sv%s is out: press v to update%s\n' \
+      "${THEME_WARN:-}" "$DASHBOARD_NEW_VERSION" "${THEME_RESET:-}"
   fi
 }
 
@@ -2832,14 +2856,25 @@ _dashboard_paint() {
 # file is never read. A failed poll keeps the last good data on screen.
 DASHBOARD_DIR=""
 DASHBOARD_FETCH_PID=""
+DASHBOARD_TOOL_CHECK_AT=""
+DASHBOARD_NEW_VERSION=""
 _dashboard_fetch_start() {
   [[ -n "$DASHBOARD_FETCH_PID" ]] && return 0
   [[ -n "$DASHBOARD_DIR" ]] || DASHBOARD_DIR=$(mktemp -d)
-  local out="$DASHBOARD_DIR/rows"
+  local out="$DASHBOARD_DIR/rows" check_tool=0
   rm -f "$out"
+  # Look for a new release on opening, then daily (see newer_tool_version).
+  if [[ -z "$DASHBOARD_TOOL_CHECK_AT" ]] || (( SECONDS - DASHBOARD_TOOL_CHECK_AT >= 86400 )); then
+    DASHBOARD_TOOL_CHECK_AT=$SECONDS
+    [[ -n "${GH_NO_EXTENSION_UPDATE_NOTIFIER:-}" ]] || check_tool=1
+  fi
   (
     trap - EXIT
+    if [[ $check_tool -eq 1 ]]; then
+      ( newer_tool_version >"$out.tool.tmp" && mv "$out.tool.tmp" "$out.tool" ) &
+    fi
     _dashboard_refresh_cache
+    wait
     printf '%s %s\n%s\n' "$DASHBOARD_CACHE_STATUS" "${DASHBOARD_QUEUED:-0}" "$DASHBOARD_ROWS_CACHE" >"$out.tmp"
     mv "$out.tmp" "$out"
   ) </dev/null >/dev/null 2>&1 &
@@ -2850,6 +2885,10 @@ _dashboard_fetch_poll() {
   kill -0 "$DASHBOARD_FETCH_PID" 2>/dev/null && return 0
   wait "$DASHBOARD_FETCH_PID" 2>/dev/null || true
   DASHBOARD_FETCH_PID=""
+  if [[ -f "$DASHBOARD_DIR/rows.tool" ]]; then
+    DASHBOARD_NEW_VERSION=$(cat "$DASHBOARD_DIR/rows.tool")
+    rm -f "$DASHBOARD_DIR/rows.tool"
+  fi
   local data="" status rows=""
   [[ -s "$DASHBOARD_DIR/rows" ]] && data=$(cat "$DASHBOARD_DIR/rows")
   status="${data%%$'\n'*}"
@@ -2884,6 +2923,7 @@ render_dashboard() {
       # Keep the frame inside the window so redraws don't scroll: show a
       # window of rows around the selection.
       local max=$(( ${DASHBOARD_LINES:-0} - 11 ))
+      [[ -z "${DASHBOARD_NEW_VERSION:-}" ]] || max=$(( max - 1 ))
       (( max < 3 )) && max=1000
       TABLE_COLOR="$has_color" render_table "$DASHBOARD_VIEW" \
         | awk -v max="$max" -v sel="$(( SEL_INDEX + 1 ))" -v color="$has_color" '
@@ -3051,6 +3091,36 @@ prompt_and_run() {
 
 # The active monitoring loop: dashboard + key handler. Refreshes every
 # REFRESH seconds (default 30). Single-key controls below the dashboard.
+# Update this tool, then reopen the dashboard on the new version.
+_dashboard_self_update() {
+  local has_color="$1" refresh="$2" self="${BASH_SOURCE[0]}"
+  if [[ -z "$DASHBOARD_NEW_VERSION" ]]; then
+    DASHBOARD_NOTICE="no newer version found (this is v$VERSION)"
+    return 0
+  fi
+  _screen_leave
+  printf '\n'
+  if [[ "$self" != */extensions/gh-runner-status/* ]]; then
+    echo "This copy wasn't installed with gh, so update it where it came from:"
+    echo "  $self"
+    _pause_for_keypress "$has_color"
+    return 0
+  fi
+  echo "Updating to v$DASHBOARD_NEW_VERSION..."
+  if ! gh extension upgrade gh-runner-status; then
+    echo "Update failed; still on v$VERSION."
+    _pause_for_keypress "$has_color"
+    return 0
+  fi
+  # exec skips the EXIT trap, so tidy up here.
+  if [[ -n "$DASHBOARD_FETCH_PID" ]]; then
+    kill "$DASHBOARD_FETCH_PID" 2>/dev/null || true
+    wait "$DASHBOARD_FETCH_PID" 2>/dev/null || true
+  fi
+  _on_exit
+  exec "$self" --config "$CONFIG_FILE" watch "$refresh"
+}
+
 dashboard_loop() {
   local refresh="${1:-30}"
   local has_color=0
@@ -3059,6 +3129,8 @@ dashboard_loop() {
   DASHBOARD_ROWS_CACHE=""
   DASHBOARD_CACHE_AT=0
   DASHBOARD_RETRY_AT=0
+  DASHBOARD_TOOL_CHECK_AT=""
+  DASHBOARD_NEW_VERSION=""
   local redraw_only=0 notice_at=0
 
   # Quit-confirmation state (Claude-Code style): the first Ctrl-D /
@@ -3215,6 +3287,10 @@ dashboard_loop() {
         handle_repl_line "$has_color" "last-used"
         _pause_for_keypress "$has_color"
         _dashboard_fetch_start
+        ;;
+      v|V)
+        quit_pending_at=0; quit_pending_reason=""
+        _dashboard_self_update "$has_color" "$refresh"
         ;;
       t|T)
         # Cycle through themes: dark → neon → light → dark.

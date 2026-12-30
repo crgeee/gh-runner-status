@@ -115,6 +115,7 @@ Or use `gh runner-status add OWNER/REPO` — it appends the repo to the config a
 | `c` | Type any command |
 | `a` | Add a repo |
 | `t` | Switch theme |
+| `v` | Update this tool, when a new version is out |
 | `h` | Help |
 | `q` | Quit |
 
@@ -296,6 +297,8 @@ gh extension install crgeee/gh-runner-status     # install
 gh extension upgrade gh-runner-status            # upgrade
 gh extension remove  gh-runner-status            # uninstall
 ```
+
+The dashboard looks for a new release at most once a day, in the background. When there is one, it says so at the top; press `v` to update and carry on in the new version. Set `GH_NO_EXTENSION_UPDATE_NOTIFIER=1` to turn the check off.
 
 The `~/.config/gh-runner-status/` directory survives uninstall so a re-install picks up your fleet.
 

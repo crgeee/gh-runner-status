@@ -254,3 +254,58 @@ fake_fleet() {
   [[ "$output" != *"unknown option"* ]]
   [ "$status" -ne 0 ]
 }
+
+@test "newer_tool_version: only a higher, well-formed version counts" {
+  VERSION=0.3.9
+  gh() { rm -f "$XDG_CACHE_HOME/gh-runner-status/latest_tool_version"; echo "$TAG"; }
+  _mtime() { echo 0; }  # always out of date
+  TAG=v0.3.10; [ "$(newer_tool_version)" = "0.3.10" ]
+  TAG=v0.3.9;  [ -z "$(newer_tool_version)" ]
+  TAG=v0.2.99; [ -z "$(newer_tool_version)" ]
+  TAG=$'v9.9.9\033[2J'; run newer_tool_version; [ "$status" -ne 0 ]; [ -z "$output" ]
+  gh() { return 1; }; run newer_tool_version; [ "$status" -ne 0 ]
+}
+
+@test "newer_tool_version: asks GitHub once a day, even across launches" {
+  VERSION=0.3.9
+  gh() { echo x >>"$CALLS"; echo v0.4.0; }
+  [ "$(newer_tool_version)" = "0.4.0" ]
+  [ "$(newer_tool_version)" = "0.4.0" ]
+  [ "$(wc -l <"$CALLS")" -eq 1 ]
+  VERSION=0.4.0; [ -z "$(newer_tool_version)" ]  # after updating
+  touch -t 202001010000 "$XDG_CACHE_HOME/gh-runner-status/latest_tool_version"
+  newer_tool_version
+  [ "$(wc -l <"$CALLS")" -eq 2 ]
+}
+
+@test "tool update: looked up on opening, then not until a day passes" {
+  DASHBOARD_CACHE_STATUS=loading DASHBOARD_ROWS_CACHE=""
+  _dashboard_refresh_cache() { DASHBOARD_CACHE_STATUS=ok; }
+  newer_tool_version() { echo x >>"$CALLS"; echo 9.9.9; }
+  unset GH_NO_EXTENSION_UPDATE_NOTIFIER
+  cycle() { _dashboard_fetch_start; wait "$DASHBOARD_FETCH_PID"; _dashboard_fetch_poll; }
+  cycle; cycle
+  [ "$(wc -l <"$CALLS")" -eq 1 ]
+  [ "$DASHBOARD_NEW_VERSION" = "9.9.9" ]
+  [[ "$(render_repl_banner 0)" == *"v9.9.9 is out: press v to update"* ]]
+  DASHBOARD_TOOL_CHECK_AT=$(( SECONDS - 86400 )); cycle
+  [ "$(wc -l <"$CALLS")" -eq 2 ]
+  # A failed check keeps what we already know; the opt-out skips it.
+  newer_tool_version() { return 1; }
+  DASHBOARD_TOOL_CHECK_AT=""; cycle
+  [ "$DASHBOARD_NEW_VERSION" = "9.9.9" ]
+  newer_tool_version() { echo x >>"$CALLS"; }
+  DASHBOARD_TOOL_CHECK_AT=""; GH_NO_EXTENSION_UPDATE_NOTIFIER=1 cycle
+  [ "$(wc -l <"$CALLS")" -eq 2 ]
+  rm -rf "$DASHBOARD_DIR"
+}
+
+@test "tool update: a copy not installed by gh is left alone" {
+  gh() { echo "$*" >>"$CALLS"; }
+  _pause_for_keypress() { :; }
+  DASHBOARD_NEW_VERSION=9.9.9
+  run _dashboard_self_update 0 30
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"wasn't installed with gh"* ]]
+  [ ! -e "$CALLS" ]
+}
