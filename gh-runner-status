@@ -979,6 +979,13 @@ local_runner_version() {
   local dir
   dir=$(local_runner_install_dir "$name")
   [[ -z "$dir" ]] && { echo ""; return 0; }
+  # `bin` is what the runner executes: a link to bin.X.Y.Z after a
+  # self-update, or a plain folder after an install or `update`, in which
+  # case any bin.X.Y.Z beside it are leftovers.
+  local v
+  v=$(sed -n 's|.*"Runner.Listener/\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*|\1|p' \
+    "$dir/bin/Runner.Listener.deps.json" 2>/dev/null | head -1) || true
+  [[ -n "$v" ]] && { echo "$v"; return 0; }
   # Match `bin.<digits>.<digits>.<digits>` exactly. Strip the path
   # prefix BEFORE sorting so dotted directory names (e.g.
   # /opt/actions-runner.v2/bin.2.334.0) don't confuse the
