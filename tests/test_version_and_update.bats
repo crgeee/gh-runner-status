@@ -147,3 +147,12 @@ teardown() {
   [ "$status" -eq 0 ]
   [ "$(paste -sd, "$TMPDIR_TEST/calls")" = "stop,start" ]
 }
+
+@test "version: the bin folder in use wins over leftover versioned ones" {
+  mkdir -p "$TMPDIR_TEST/bin" "$TMPDIR_TEST/bin.2.338.2"
+  printf '{\n "targets": {\n  "Runner.Listener/2.339.1": {},\n  "Runner.Common/2.0.0": {}\n' \
+    >"$TMPDIR_TEST/bin/Runner.Listener.deps.json"
+  local_runner_install_dir() { echo "$TMPDIR_TEST"; }
+  run local_runner_version "actions.runner.x.y"
+  [ "$output" = "2.339.1" ]
+}
