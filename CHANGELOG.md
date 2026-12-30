@@ -12,6 +12,18 @@ file automatically. The "Unreleased" section is what release-please
 will roll into the next tagged release.
 -->
 
+## [0.3.13](https://github.com/crgeee/gh-runner-status/compare/v0.3.12...v0.3.13) (2026-12-30)
+
+
+### Features
+
+* flag out-of-date runners everywhere and update them from the dashboard ([#39](https://github.com/crgeee/gh-runner-status/issues/39)) ([e2713de](https://github.com/crgeee/gh-runner-status/commit/e2713de1da66cbd5b98a43dd1feb5361d35eff6a))
+
+
+### Bug Fixes
+
+* print valid JSON from local --json when a runner is stopped ([7e26d28](https://github.com/crgeee/gh-runner-status/commit/7e26d28361d83844d6627f5702c89ae3450e2e29))
+
 ## [0.3.12](https://github.com/crgeee/gh-runner-status/compare/v0.3.11...v0.3.12) (2026-12-30)
 
 

@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-VERSION="0.3.12" # x-release-please-version
+VERSION="0.3.13" # x-release-please-version
 
 # Find our own folder, following symlinks (macOS readlink has no -f).
 SELF="${BASH_SOURCE[0]}"
