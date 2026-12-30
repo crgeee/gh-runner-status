@@ -26,7 +26,7 @@ The details. For the quick start, see the [README](../README.md).
 | JOB | The job, and how long it has been running |
 | LAST USED | When it last ran a job. `-` means unknown |
 | UPTIME, CPU, MEM | Only for runners on this machine. Includes the job's own processes |
-| VERSION | Only for runners on this machine. `*` means outdated |
+| VERSION | The runner software. `*` means out of date |
 
 **Naming other machines.** GitHub doesn't say where a runner lives. Name them in `~/.config/gh-runner-status/hosts`, one `PATTERN HOST` per line:
 
@@ -45,6 +45,7 @@ build-mac-*  mac-mini
 | `s` / `x` | Start / stop it. Stopping asks first if it's running a job |
 | `l` | Its recent logs |
 | `d` | Delete it from GitHub. You type its name to confirm |
+| `g` | Update its runner software, if out of date. Asks first |
 | `u` | Look up when each runner was last used |
 | `r` | Refresh from GitHub now |
 | `c` | Type any command |
@@ -96,6 +97,10 @@ gh runner-status update NAME             # do it
 
 - **If the runner is busy, its job is cut off.** Check first.
 - A running runner is restarted. A stopped one stays stopped.
+
+In the dashboard, the top line counts runners that are out of date. Select one and press `g` to update it. That works on the machine it lives on.
+
+**Usually you can leave them alone.** Runners update themselves when they're online, unless that was turned off. One that has been offline for a while will show as out of date until it reconnects.
 
 ## Surviving a reboot
 

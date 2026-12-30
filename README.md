@@ -66,6 +66,7 @@ Pick a runner with `↑` `↓`, then press one key.
 | `s` / `x` | Start / stop |
 | `l` | Logs |
 | `d` | Delete (you type its name first) |
+| `g` | Update, if it's out of date (asks first) |
 | `r` | Refresh now |
 | `h` | All the other keys |
 | `q` | Quit |

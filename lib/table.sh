@@ -139,9 +139,10 @@ render_table() {
         }
         ic = icon_for(f[3])
         if (icons) printf "%s%s ", c, ic
-        printf "%s%-*s%s  %-*s  %-*s  %s%-*s%s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s\n", \
+        printf "%s%-*s%s  %-*s  %-*s  %s%-*s%s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %s%-*s%s  %s\n", \
           (icons ? r : ""), wr, f[1], "", wn, f[2], wh, f[12], c, ws, f[3], r, \
-          wb, f[4], wj, f[10], wl, f[11], wu, f[5], wc, f[6], wm, f[7], wv, f[8], f[9]
+          wb, f[4], wj, f[10], wl, f[11], wu, f[5], wc, f[6], wm, f[7], \
+          (f[8] ~ /\*$/ ? (color ? c_warn : "") : ""), wv, f[8], (f[8] ~ /\*$/ ? r : ""), f[9]
       }
     }'
 }

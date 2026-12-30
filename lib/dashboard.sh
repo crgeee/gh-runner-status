@@ -29,7 +29,7 @@ render_repl_banner() {
 render_repl_footer() {
   local has_color="$1"
   local refresh="${2:-30}"
-  local keys="[↑↓] select  [i]nfo [s]tart [x] stop [l]ogs [d]elete  •  [u]sed [r]efresh [c]ommand [a]dd [t]heme [h]elp [q]uit"
+  local keys="[↑↓] select  [i]nfo [s]tart [x] stop [l]ogs [d]elete [g] update  •  [u]sed [r]efresh [c]ommand [a]dd [t]heme [h]elp [q]uit"
   if [[ $has_color -eq 1 ]]; then
     printf '%s─%s ' "$THEME_RULE" "$THEME_RESET"
     printf '%s' "$keys" | awk -v k="$THEME_HOTKEY" -v l="$THEME_HOTKEY_LBL" -v r="$THEME_RESET" '
@@ -106,6 +106,7 @@ _dashboard_digest() {
     | n(.status == "online" and .busy != true) as $idle
     | n(.status == "offline") as $offline
     | ($queued | tonumber? // 0) as $q
+    | n(.version_status == "outdated") as $old
     | (($hist | split(" ") | map(tonumber? // empty)) + [$cpu]) as $h
     | (($h + [100]) | max) as $top
     | $cpu,
@@ -115,6 +116,7 @@ _dashboard_digest() {
        + (if $q > 0 then " • " + ("\($q) run\(if $q == 1 then "" else "s" end) waiting"
              + (if $busy + $idle == 0 then ", no runners online" else "" end) | paint($warn))
           else "" end)
+       + (if $old > 0 then " • " + ("\($old) out of date" | paint($warn)) else "" end)
        + (if ($h | max) > 0 then
             "   this machine: \($cpu)% CPU "
             + ($h[-24:] | map("▁▂▃▄▅▆▇█"[(. * 7 / $top | floor):][:1]) | add | paint($ok))
@@ -124,7 +126,8 @@ _dashboard_digest() {
        + ("   GitHub \($age)s ago" | paint($dim))
        + (if $stale == "1" then " " + ("(unreachable, retrying)" | paint($warn)) else "" end)),
       (.[] | [(.repo // "-"), (.name // "-"), (if .local == true then 1 else 0 end),
-              (if .busy == true then 1 else 0 end), (.host // "-")] | map(clean) | join("\t"))'
+              (if .busy == true then 1 else 0 end), (.host // "-"),
+              (.version_status // "unknown"), (.runner_version // "-")] | map(clean) | join("\t"))'
 }
 
 # Selection is remembered by runner, not row number, so it stays put
@@ -181,7 +184,7 @@ _dashboard_select() {
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     if (( i == at )); then
-      IFS=$'\t' read -r SEL_REPO SEL_NAME SEL_LOCAL SEL_BUSY SEL_HOST <<<"$line"
+      IFS=$'\t' read -r SEL_REPO SEL_NAME SEL_LOCAL SEL_BUSY SEL_HOST SEL_VSTATUS SEL_VERSION <<<"$line"
       SEL_KEY="$SEL_REPO"$'\t'"$SEL_NAME"
       break
     fi
@@ -209,7 +212,8 @@ _dashboard_info() {
       (if .etime then "  Uptime:    \($uptime)" else empty end),
       (if .cpu_pct != null then "  CPU:       \(.cpu_pct)%" else empty end),
       (if .rss_kb != null then "  Memory:    \(.rss_kb / 1024 | floor)M" else empty end),
-      (if .runner_version then "  Version:   \(.runner_version) (\(.version_status))" else empty end),
+      (if .runner_version then "  Version:   \(.runner_version) (\(if .version_status == "outdated" then "out of date\(if .local then ", press g to update" else "" end)"
+                                                              elif .version_status == "ok" then "latest" else "latest version unknown" end))" else empty end),
       (if .install_dir then "  Folder:    \(.install_dir)" else empty end),
       "  Labels:    \(.labels // [] | join(", "))",
       "  On GitHub: https://github.com/\(.repo)/settings/actions/runners"
@@ -221,7 +225,7 @@ _dashboard_act() {
   local action="$1" has_color="$2" label pid i
   [[ -n "$SEL_KEY" ]] || return 0
   label="actions.runner.${SEL_REPO//\//-}.${SEL_NAME}"
-  if [[ "$SEL_LOCAL" != "1" && "$action" =~ ^(start|stop|logs)$ ]]; then
+  if [[ "$SEL_LOCAL" != "1" && "$action" =~ ^(start|stop|logs|update)$ ]]; then
     local where="another machine"
     [[ "$SEL_HOST" != "-" ]] && where="$SEL_HOST"
     DASHBOARD_NOTICE="$SEL_NAME is on $where; $action it from there"
@@ -244,6 +248,25 @@ _dashboard_act() {
       _screen_leave
       printf '\n'
       remove_runner "$SEL_REPO" "$SEL_NAME" || true
+      _pause_for_keypress "$has_color"
+      _dashboard_fetch_start
+      ;;
+    update)
+      if [[ "$SEL_VSTATUS" != "outdated" ]]; then
+        DASHBOARD_NOTICE="$SEL_NAME has no newer version to install (it's on $SEL_VERSION)"
+        return 0
+      fi
+      local answer="" warning=""
+      [[ "$SEL_BUSY" == "1" ]] && warning=" It is running a job, which will be cut off."
+      printf '\n  Update %s from %s?%s [y/N] ' "$SEL_NAME" "$SEL_VERSION" "$warning"
+      read -rsn 1 answer || true
+      if [[ "$answer" != "y" && "$answer" != "Y" ]]; then
+        DASHBOARD_NOTICE="left $SEL_NAME on $SEL_VERSION"
+        return 0
+      fi
+      _screen_leave
+      printf '\n\n'
+      dispatch_subcommand update "$label" || true
       _pause_for_keypress "$has_color"
       _dashboard_fetch_start
       ;;
@@ -719,6 +742,7 @@ dashboard_loop() {
       s|S) _dashboard_act start "$has_color" ;;
       x|X) _dashboard_act stop "$has_color" ;;
       d|D) _dashboard_act delete "$has_color" ;;
+      g|G) _dashboard_act update "$has_color" ;;
       u|U)
         quit_pending_at=0; quit_pending_reason=""
         _screen_leave

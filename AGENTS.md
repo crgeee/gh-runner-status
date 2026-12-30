@@ -53,8 +53,9 @@ Prefix each with `gh runner-status`.
 | `last_used` | number or null | Unix seconds. null when unknown |
 | `local` | boolean | Only present, as `true`, for runners on this machine |
 | `job`, `job_seconds` | string, number | Current job and how long it has run. Missing or null when idle or unknown |
-| `install_dir`, `runner_version` | string | Local runners only |
-| `version_status` | string | Local runners only: `ok`, `outdated` or `unknown` |
+| `runner_version` | string or null | |
+| `version_status` | string | `ok`, `outdated` or `unknown` |
+| `install_dir` | string | Local runners only |
 | `cpu_pct`, `rss_kb`, `etime`, `jobs_active` | number, number, string, number | Local runners only. null when stopped |
 
 `local --json` returns an array of `name`, `pid`, `running`, `etime`, `cpu_pct`, `rss_kb`, `jobs_active`. Here `name` is the full label (`actions.runner.OWNER-REPO.NAME`), and `pid` is a string. `pid`, `etime`, `cpu_pct` and `rss_kb` are null when stopped.

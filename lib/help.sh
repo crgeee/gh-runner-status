@@ -99,6 +99,7 @@ Dashboard keys (single keystroke):
   x             Stop it         (asks first if it is running a job)
   l             Its recent logs
   d             Delete it from GitHub (asks you to type its name)
+  g             Update its runner software, if out of date (asks first)
 
   u             Look up when each runner was last used
   r             Refresh from GitHub now

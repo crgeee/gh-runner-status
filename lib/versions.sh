@@ -90,9 +90,15 @@ newer_tool_version() {
     mkdir -p "${cache%/*}" && printf '%s\n' "$v" >"$cache.$$" && mv -f "$cache.$$" "$cache" || true
   fi
   [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  awk -v new="$v" -v cur="$VERSION" 'BEGIN {
+  if _version_older "$VERSION" "$v"; then echo "$v"; fi
+}
+
+# Is version $1 older than $2?
+_version_older() {
+  awk -v cur="$1" -v new="$2" 'BEGIN {
     split(new, a, "."); split(cur, b, ".")
-    for (i = 1; i <= 3; i++) if (a[i] + 0 != b[i] + 0) { if (a[i] + 0 > b[i] + 0) print new; exit }
+    for (i = 1; i <= 3; i++) if (a[i] + 0 != b[i] + 0) exit !(a[i] + 0 > b[i] + 0)
+    exit 1
   }'
 }
 
@@ -103,9 +109,9 @@ runner_version_status() {
   latest=$(latest_runner_version)
   if [[ -z "$installed" || -z "$latest" ]]; then
     echo "unknown"
-  elif [[ "$installed" == "$latest" ]]; then
-    echo "ok"
-  else
+  elif _version_older "$installed" "$latest"; then
     echo "outdated"
+  else
+    echo "ok"
   fi
 }
