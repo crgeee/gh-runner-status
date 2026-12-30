@@ -211,7 +211,7 @@ OPTIONS:
   --config FILE   Read repos from FILE (one per line). Default:
                   $XDG_CONFIG_HOME/gh-runner-status/repos
                   or ~/.config/gh-runner-status/repos
-  --json          Print raw JSON instead of the table (list/local/notify)
+  --json          Print raw JSON instead of the table (list/local/stats)
   --threshold N   For `notify`: only alert if N+ runners are offline
                   (default 1)
   -h, --help      Show this message
@@ -1630,10 +1630,11 @@ dispatch_subcommand() {
           first=0
           jq -nc --arg name "$r" --arg pid "${pid:-}" --arg etime "${etime:-}" \
                  --arg cpu "${cpu:-}" --arg rss_kb "${rss:-}" --arg jobs "${jobs:-0}" \
-            '{name: $name, pid: ($pid | select(. != "")), running: ($pid != ""),
-              etime: ($etime | select(. != "")),
-              cpu_pct: ($cpu | select(. != "") | tonumber? // null),
-              rss_kb: ($rss_kb | select(. != "") | tonumber? // null),
+            'def opt: if . == "" then null else . end;
+             {name: $name, pid: ($pid | opt), running: ($pid != ""),
+              etime: ($etime | opt),
+              cpu_pct: ($cpu | tonumber? // null),
+              rss_kb: ($rss_kb | tonumber? // null),
               jobs_active: ($jobs | tonumber? // 0)}'
         done < <(list_local_runners)
         echo "]"
