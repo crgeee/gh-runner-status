@@ -12,6 +12,13 @@ file automatically. The "Unreleased" section is what release-please
 will roll into the next tagged release.
 -->
 
+## [0.3.12](https://github.com/crgeee/gh-runner-status/compare/v0.3.11...v0.3.12) (2026-12-30)
+
+
+### Bug Fixes
+
+* clean control characters from runner status and os too ([881a55f](https://github.com/crgeee/gh-runner-status/commit/881a55f95c54bbe9839b610edcfc86dd730d3c6d))
+
 ## [0.3.11](https://github.com/crgeee/gh-runner-status/compare/v0.3.10...v0.3.11) (2026-12-30)
 
 
