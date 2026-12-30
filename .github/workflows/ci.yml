@@ -52,6 +52,7 @@ jobs:
           # the main script — completions also need to work on bash 3.2.
           BASH_SOURCES=(
             gh-runner-status
+            lib/*.sh
             completions/gh-runner-status.bash
           )
           scan() {
@@ -177,7 +178,7 @@ jobs:
         run: |
           mkdir -p coverage
           kcov \
-            --include-path="$(pwd)/gh-runner-status" \
+            --include-path="$(pwd)/gh-runner-status,$(pwd)/lib" \
             --bash-handle-sh-invocation \
             coverage \
             "$(command -v bats)" tests/

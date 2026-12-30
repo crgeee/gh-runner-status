@@ -89,7 +89,8 @@ gh runner-status list OWNER/REPO --json | jq --arg n NAME 'any(.[]; .name == $n 
 
 ## Working on this repo
 
-- **The program is one file:** `gh-runner-status`. Tests are in `tests/`, docs in `docs/`.
+- **Start at `gh-runner-status`.** It parses arguments and loads `lib/`. Each file in `lib/` says what it holds on line 2. Subcommands are `cmd_*` functions in `lib/commands.sh`, `lib/install.sh` and `lib/doctor.sh`.
+- Tests are in `tests/`, docs in `docs/`.
 - **It must run on bash 3.2** (the macOS default): no `mapfile`, `${var,,}`, `declare -n`, or fractional `read -t`.
 - **Before you finish**, run `bash tests/lint.sh && bats tests/`. Both must pass.
 - **To test functions**, source the script with `GH_RUNNER_STATUS_NO_MAIN=1`. Restore bats' EXIT trap afterwards, as the existing tests do, or failures go unreported.
